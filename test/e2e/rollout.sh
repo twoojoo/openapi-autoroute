@@ -4,7 +4,7 @@
 #
 #   test/e2e/rollout.sh           create, test, delete
 #   KEEP=1 test/e2e/rollout.sh    leave the cluster running (or reuse it)
-#   ONLY="normal strict" ...      only these of the first group
+#   ONLY="normal strict" ...      only these scenarios (also crash)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 NODE=${NODE:-openapi-autoroute-rollout}
@@ -13,7 +13,7 @@ go build -o "$DEV/probe" ./test/e2e/probe
 LOGS=$DEV/rollout; rm -rf "$LOGS"; mkdir -p "$LOGS"
 
 PLAIN="normal revoke failed overlap undone socket absent"
-GATED="strict held"
+GATED="strict held crash"
 REPLICAS=4
 
 # document PATH...: "-" in front means private
@@ -83,7 +83,7 @@ collect() {
 }
 JOBS=()
 
-step "nine services"
+step "the services"
 for s in $PLAIN $GATED; do release "$s" v1 "" /same /items/'{id}' /old /revoked & done; wait $(jobs -p) || true
 {
   echo 'config:'
@@ -95,8 +95,11 @@ for s in $PLAIN $GATED; do release "$s" v1 "" /same /items/'{id}' /old /revoked 
     echo "    - {name: $s, namespace: shop, port: 80, hostnames: [$s.example.com], spec: {path: /openapi.json}, rollout: {readinessGate: $g}, extraPaths: [{type: PathPrefix, value: /live, timeouts: {request: 0s}}]}"
   done
 } > "$DEV/rollout-values.yaml"
-helm upgrade --install oa charts/openapi-autoroute -n autoroute --create-namespace \
-  --set image.repository=${IMG%:*},image.tag=${IMG#*:},podAnnotations.t="t$RANDOM" -f "$DEV/rollout-values.yaml" --wait --timeout 2m >/dev/null
+controller() { # HELM ARGUMENTS
+  helm upgrade --install oa charts/openapi-autoroute -n autoroute --create-namespace \
+    --set image.repository=${IMG%:*},image.tag=${IMG#*:},podAnnotations.t="t$RANDOM" -f "$DEV/rollout-values.yaml" "$@" --wait --timeout 2m >/dev/null
+}
+controller
 for s in $PLAIN $GATED; do done_ "$s" || { bad "$s never got ready"; log --tail=20; exit 1; }; done
 for s in $PLAIN $GATED; do
   end=$((SECONDS+60)); until [ "$(code /revoked GET "$s.example.com")" = 200 ] || [ $SECONDS -ge $end ]; do sleep 0.3; done
@@ -149,10 +152,34 @@ step "releases with the controller running"
 # Kept in .dev/rollout: the cluster soon forgets them.
 log -f >"$LOGS/controller.log" 2>&1 & STREAMS=$!
 kubectl -n envoy-gateway-system logs -f -c envoy -l gateway.envoyproxy.io/owning-gateway-name=public --tail=1 >"$LOGS/envoy.log" 2>&1 & STREAMS+=" $!"
-for s in ${ONLY:-normal revoke strict failed undone overlap socket}; do scenario "$s"; done; collect
+for s in ${ONLY:-normal revoke strict failed undone overlap socket}; do [ "$s" = crash ] || scenario "$s"; done; collect
 kill $STREAMS 2>/dev/null || true
 kubectl get --raw "/api/v1/namespaces/autoroute/pods/$(kubectl -n autoroute get pod -l app.kubernetes.io/instance=oa -o jsonpath='{.items[0].metadata.name}'):8080/proxy/metrics" \
   | awk '/^autoroute_cycle_duration_seconds_(bucket|sum|count)/ {printf "%s ", $0} END {print ""}' | sed 's/autoroute_cycle_duration_seconds_//g' || true
+
+# The leader freezes, as when its node dies: it does not give up its lease.
+# Later it wakes up, still convinced to be the leader.
+leader() { kubectl -n autoroute get lease autoroute-oa -o jsonpath='{.spec.holderIdentity}'; }
+signal() { # SIGNAL POD
+  local id; id=$(docker exec $NODE crictl ps -q --label "io.kubernetes.pod.name=$2")
+  docker exec $NODE kill "-$1" "$(docker exec $NODE crictl inspect "$id" | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["pid"])')"
+}
+if [[ " ${ONLY:-crash} " = *" crash "* ]]; then
+  step "the leader of two freezes during a release with the gate"
+  controller --set replicas=2
+  until [ -n "$(leader)" ]; do sleep 0.5; done; sleep 2; old=$(leader)
+  watch_ crash always:/same always:/items/7 opens:/new closes:/old closes:/revoked
+  signal STOP "$old"; t=$SECONDS
+  release crash v2 "" "${V2[@]}" -/revoked
+  until [ "$(leader)" != "$old" ] || [ $((SECONDS-t)) -gt 60 ]; do sleep 0.5; done
+  [ "$(leader)" != "$old" ] && ok "crash: the other took over after $((SECONDS-t))s" || bad "crash: no new leader"
+  signal CONT "$old"
+  done_ crash && ok "crash: the release went on" || bad "crash: the release is stuck"
+  gone crash; judge crash $WATCH
+  until [ "$(kubectl -n autoroute get pod "$old" -o jsonpath='{.status.containerStatuses[0].restartCount}')" != 0 ] || [ $((SECONDS-t)) -gt 120 ]; do sleep 1; done
+  [ "$(kubectl -n autoroute get pod "$old" -o jsonpath='{.status.containerStatuses[0].restartCount}')" != 0 ] && [ "$(leader)" != "$old" ] \
+    && ok "crash: the old leader stepped down" || bad "crash: two leaders"
+fi
 [ -z "${ONLY:-}" ] || exit "$fails"
 
 step "a release with the controller stopped"

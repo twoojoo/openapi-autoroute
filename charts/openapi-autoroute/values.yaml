@@ -12,8 +12,13 @@ config: {}
 # Separates several installations in one cluster. Defaults to the release name.
 instance: ""
 
-# With 2 or more, one replica works and the others wait for its lease.
+# With 2 or more, one replica works and the others wait for its lease. Use 2
+# with rollout.readinessGate: without a controller no new pod gets ready.
 replicas: 1
+
+# With 2 or more replicas: node maintenance stops one at a time.
+podDisruptionBudget:
+  enabled: true
 
 image:
   repository: ghcr.io/twoojoo/openapi-autoroute
@@ -39,6 +44,8 @@ podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+# By default several replicas prefer different nodes.
+topologySpreadConstraints: []
 
 # Needs the Prometheus Operator.
 podMonitor:

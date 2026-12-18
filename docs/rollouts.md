@@ -80,7 +80,8 @@ closes the gap: a new pod gets no traffic until its routes are in place.
 
 The price: **with the gate, no new pod becomes ready while the controller is down**. That stops
 releases, and also the replacement of pods after a node failure or a scale-up. Run two replicas of the
-controller. To give it up, remove the gate from the Deployment first, then from the configuration.
+controller (`replicas: 2` in the chart): one works, the other takes over in a few seconds when the first is
+stopped, and in about 20 when it dies without a word. To give it up, remove the gate from the Deployment first, then from the configuration.
 
 If the document cannot be read or the gateway refuses a route, the pod keeps waiting and gets an event
 with the reason (`kubectl describe pod`); `autoroute_gated_pods` counts them.
