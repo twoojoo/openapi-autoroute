@@ -146,8 +146,12 @@ publish < "$DEV/v3.json"
 within 40 200 /returns/7
 
 step "metrics"
-kubectl get --raw "/api/v1/namespaces/autoroute/pods/$(kubectl -n autoroute get lease autoroute-oa -o jsonpath='{.spec.holderIdentity}'):8080/proxy/metrics" \
-  | grep -E '^autoroute_(endpoints|spec_up|rejected_routes|errors_total)' || bad "no metrics"
+metrics() { # of the leader: for a moment there is none, then its first cycle has to finish
+  local pod; pod=$(kubectl -n autoroute get lease autoroute-oa -o jsonpath='{.spec.holderIdentity}')
+  [ -n "$pod" ] && kubectl get --raw "/api/v1/namespaces/autoroute/pods/$pod:8080/proxy/metrics" 2>/dev/null \
+    | grep -E '^autoroute_(endpoints|spec_up|rejected_routes|errors_total)'
+}
+end=$((SECONDS+30)); until metrics; do [ $SECONDS -lt $end ] || { bad "no metrics"; break; }; sleep 0.5; done
 
 step "largest routes against old and new Gateway API definitions"
 cat > "$DEV/big.yaml" <<'Y'
