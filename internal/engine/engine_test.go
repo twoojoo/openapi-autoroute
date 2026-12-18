@@ -126,7 +126,7 @@ func doc(ops ...string) string {
 	for _, o := range ops {
 		o, private := strings.CutPrefix(o, "-")
 		m, p, _ := strings.Cut(o, " ")
-		paths[p] = append(paths[p], fmt.Sprintf(`"%s":{"x-expose":%v}`, strings.ToLower(m), !private))
+		paths[p] = append(paths[p], fmt.Sprintf(`"%s":{"x-autoroute-expose":%v}`, strings.ToLower(m), !private))
 	}
 	var out []string
 	for p, ms := range paths {
@@ -530,7 +530,7 @@ func TestConfigurationChangesDoNotWait(t *testing.T) {
 
 func TestParameterFormats(t *testing.T) {
 	with := func(format string) string {
-		return `{"openapi":"3.0.0","paths":{"/x/{id}":{"get":{"x-expose":true,"parameters":[{"name":"id","in":"path","schema":{"type":"` + format + `"}}]}}}}`
+		return `{"openapi":"3.0.0","paths":{"/x/{id}":{"get":{"x-autoroute-expose":true,"parameters":[{"name":"id","in":"path","schema":{"type":"` + format + `"}}]}}}}`
 	}
 	w := newWorld(t, svc("a"))
 	w.docs["a"] = with("string")

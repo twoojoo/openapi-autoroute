@@ -72,7 +72,7 @@ kubectl get httproute -n shop -o json | grep -q '"reason": "Accepted"' && ok "ac
 
 step "additions, removals, revocations"
 sed 's#"/orders/mine"#"/orders/new-path"#' test/e2e/orders.json > "$DEV/v2.json"
-sed 's#"/orders": {"get": {"x-expose": true}#"/orders": {"get": {"x-expose": false}#; s#"/orders/{id}"#"/returns/{id}"#' "$DEV/v2.json" > "$DEV/v3.json"
+sed 's#"/orders": {"get": {"x-autoroute-expose": true}#"/orders": {"get": {"x-autoroute-expose": false}#; s#"/orders/{id}"#"/returns/{id}"#' "$DEV/v2.json" > "$DEV/v3.json"
 publish < "$DEV/v2.json"
 within 8 200 /orders/new-path
 expect 200 /orders/mine            # matched by /orders/{id} anyway
@@ -85,7 +85,7 @@ within 30 404 /orders/7
 wait $WS && ok "websocket open while the routes changed ($(cat "$DEV/ws.log"))" || bad "websocket dropped: $(cat "$DEV/ws.log")"
 
 step "rollout: old and new documents in turn"
-sed 's#"/orders": {"get": {"x-expose": false}#"/orders": {"get": {"x-expose": true}#' "$DEV/v3.json" > "$DEV/v4.json"
+sed 's#"/orders": {"get": {"x-autoroute-expose": false}#"/orders": {"get": {"x-autoroute-expose": true}#' "$DEV/v3.json" > "$DEV/v4.json"
 leaked=0
 for _ in 1 2 3 4 5; do
   for v in v4 v3; do publish < "$DEV/$v.json"; for _ in 1 2 3 4 5; do sleep 0.6; [ "$(code /orders)" = 404 ] || leaked=1; done; done
@@ -155,7 +155,7 @@ defaults: {parentRefs: [{name: public, namespace: gateways}], hostnames: [api.ex
 services: [{name: big, namespace: shop, port: 80, spec: {path: /o}}]
 Y
 { printf '{"openapi":"3.0.0","paths":{'
-  for i in $(seq 300); do [ "$i" = 1 ] || printf ,; printf '"/p%s/{id}":{"get":{"x-expose":true}}' "$i"; done
+  for i in $(seq 300); do [ "$i" = 1 ] || printf ,; printf '"/p%s/{id}":{"get":{"x-autoroute-expose":true}}' "$i"; done
   printf '}}'; } > "$DEV/big.json"
 cli plan --config "$DEV/big.yaml" --spec big="$DEV/big.json" -o yaml > "$DEV/big-routes.yaml"
 kubectl delete validatingadmissionpolicy,validatingadmissionpolicybinding --all >/dev/null 2>&1 || true

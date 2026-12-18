@@ -27,7 +27,7 @@ type Op struct {
 	Method string                `json:"method"`
 	Params map[string]spec.Param `json:"params,omitempty"`
 	Public bool                  `json:"public,omitempty"`
-	// Mark is the x-expose of the document, nil when absent. It tells a change
+	// Mark is the x-autoroute-expose of the document, nil when absent. It tells a change
 	// of the document from one of the configuration.
 	Mark         *bool      `json:"mark,omitempty"`
 	MissingSince *time.Time `json:"missingSince,omitempty"`

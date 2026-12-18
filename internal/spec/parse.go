@@ -1,5 +1,5 @@
 // Package spec downloads OpenAPI documents and reads the few parts that matter
-// for routing: paths, methods, path parameters and the x-expose extension.
+// for routing: paths, methods, path parameters and the x-autoroute-expose extension.
 package spec
 
 import (
@@ -15,7 +15,9 @@ import (
 )
 
 // ExposeKey marks an operation, or a whole path, as public or private.
-const ExposeKey = "x-expose"
+const ExposeKey = prefix + "expose"
+
+const prefix = "x-autoroute-"
 
 var methods = []string{"get", "head", "post", "put", "delete", "options", "trace", "patch"}
 
@@ -85,6 +87,7 @@ func Parse(b []byte) (*Document, error) {
 			doc.warn("%s: skipped, %v", p, err)
 			continue
 		}
+		doc.unknown(p, item)
 		itemExpose, err := expose(item)
 		if err != nil {
 			doc.warn("%s: treated as private, %v", p, err)
@@ -112,6 +115,7 @@ func Parse(b []byte) (*Document, error) {
 			for k, v := range own {
 				o.Params[k] = v
 			}
+			doc.unknown(at, op)
 			e, err := expose(op)
 			if err != nil {
 				doc.warn("%s: treated as private, %v", at, err)
@@ -146,6 +150,16 @@ func serverPath(root object) string {
 }
 
 func (d *Document) warn(f string, a ...any) { d.Warnings = append(d.Warnings, fmt.Sprintf(f, a...)) }
+
+// unknown reports fields that look like ours but are not: most likely typing
+// mistakes, which would otherwise go unnoticed.
+func (d *Document) unknown(at string, o object) {
+	for _, k := range sortedKeys(o) {
+		if strings.HasPrefix(strings.ToLower(k), prefix) && k != ExposeKey {
+			d.warn("%s: unknown field %s ignored, only %s exists", at, k, ExposeKey)
+		}
+	}
+}
 
 // expose returns false, not nil, for a malformed value: when in doubt, private.
 func expose(o object) (*bool, error) {

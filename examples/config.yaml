@@ -34,6 +34,6 @@ services:
     service: catalog-api
     port: 8080
     spec: {path: /v3/api-docs}
-    # Everything is public unless marked x-expose: false
+    # Everything is public unless marked x-autoroute-expose: false
     expose: all
     removal: {policy: manual}

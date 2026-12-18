@@ -1,11 +1,11 @@
 {
   "openapi": "3.0.0",
   "paths": {
-    "/orders": {"get": {"x-expose": true}, "post": {}},
-    "/orders/{id}": {"get": {"x-expose": true}},
-    "/orders/mine": {"get": {"x-expose": true}},
-    "/orders/export": {"get": {"x-expose": false}},
-    "/orders/upload": {"post": {"x-expose": true}},
-    "/internal/health": {"get": {"x-expose": true}}
+    "/orders": {"get": {"x-autoroute-expose": true}, "post": {}},
+    "/orders/{id}": {"get": {"x-autoroute-expose": true}},
+    "/orders/mine": {"get": {"x-autoroute-expose": true}},
+    "/orders/export": {"get": {"x-autoroute-expose": false}},
+    "/orders/upload": {"post": {"x-autoroute-expose": true}},
+    "/internal/health": {"get": {"x-autoroute-expose": true}}
   }
 }

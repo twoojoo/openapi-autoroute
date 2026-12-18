@@ -4,7 +4,7 @@
 
 openapi-autoroute reads the OpenAPI documents of your services and keeps
 [Gateway API](https://gateway-api.sigs.k8s.io) `HTTPRoute`s in sync with them. Mark an operation
-with `x-expose: true`, deploy, and it is public. Remove it, and the route goes away.
+with `x-autoroute-expose: true`, deploy, and it is public. Remove it, and the route goes away.
 
 It is **not a proxy**. Traffic stays on the gateway you already run (Envoy Gateway or any other
 Gateway API implementation that supports regular expressions). If openapi-autoroute stops, every
@@ -38,11 +38,14 @@ failed releases work the same way. See [docs/rollouts.md](docs/rollouts.md).
    paths:
      /orders/{id}:
        get:
-         x-expose: true
+         x-autoroute-expose: true
    ```
 
-   With NestJS: `@ApiExtension('x-expose', true)`. With FastAPI:
-   `@app.get("/orders/{id}", openapi_extra={"x-expose": True})`.
+   With NestJS: `@ApiExtension('x-autoroute-expose', true)`. With FastAPI:
+   `@app.get("/orders/{id}", openapi_extra={"x-autoroute-expose": True})`.
+
+   It also works on a whole path, for all its methods. It is the only field of its kind: any other
+   `x-autoroute-*` is reported as a likely typing mistake.
 
 2. Write the configuration:
 
@@ -98,7 +101,7 @@ Under `defaults` or in a service:
 |---|---|---|
 | `parentRefs` | required | Gateways: `name`, `namespace`, `sectionName` |
 | `hostnames` | required | Public host names |
-| `expose` | `marked` | `marked`: only `x-expose: true`. `all`: everything except `x-expose: false` |
+| `expose` | `marked` | `marked`: only `x-autoroute-expose: true`. `all`: everything except `x-autoroute-expose: false` |
 | `removal.policy` | `drain` | When an operation leaves the document. `drain`: routed to the old pods until they are gone. `immediate`: closed at the first ready new pod. `delayed`: kept for `removal.after`. `manual`: kept until you confirm |
 | `removal.after` | `5m` | Grace period for `delayed`, and for `drain` when versions are not visible |
 | `rollout.byVersion` | `true` | Read the document of each running version and route by version. Needs read access to pods, ReplicaSets and EndpointSlices, and write access to Services |

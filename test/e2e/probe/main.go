@@ -104,7 +104,7 @@ func ws(addr, host, path string, d time.Duration) error {
 // gen imitates an ordinary API: collections with private actions next to the
 // identifier, which is what makes the expressions long.
 func gen(n int) map[string]any {
-	on, off := map[string]any{"x-expose": true}, map[string]any{}
+	on, off := map[string]any{"x-autoroute-expose": true}, map[string]any{}
 	paths := map[string]any{}
 	for i := range (n + 11) / 12 {
 		p := fmt.Sprintf("/api/resource-%03d", i)
@@ -140,7 +140,7 @@ func mark(file string) error {
 		ops, _ := paths[p].(map[string]any)
 		for _, m := range []string{"get", "post", "put", "patch", "delete"} {
 			if o, ok := ops[m].(map[string]any); ok {
-				o["x-expose"] = rnd.Intn(4) != 0
+				o["x-autoroute-expose"] = rnd.Intn(4) != 0
 			}
 		}
 	}

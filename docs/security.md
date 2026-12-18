@@ -6,7 +6,7 @@ reachable; it is not an access control system.
 ## Who can make something public
 
 Anyone who can change the document a service serves, or the configuration. With `expose: marked`
-this takes an explicit `x-expose: true`. With `expose: all` every new operation is public as soon
+this takes an explicit `x-autoroute-expose: true`. With `expose: all` every new operation is public as soon
 as it is deployed. `exclude` always wins over the document, so platform teams can set limits that
 application teams cannot lift.
 

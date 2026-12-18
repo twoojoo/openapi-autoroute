@@ -14,13 +14,13 @@ openapi: 3.1.0
 servers: [{url: "https://example.com/v2"}]
 paths:
   /orders/{id}:
-    x-expose: true
+    x-autoroute-expose: true
     parameters: [{$ref: "#/components/parameters/Id"}]
     get: {responses: {200: {description: ok}}}
-    delete: {x-expose: false}
+    delete: {x-autoroute-expose: false}
   /reports/{kind}/{day}:
     get:
-      x-expose: "yes"
+      x-autoroute-expose: "yes"
       parameters:
         - {name: kind, in: path, schema: {$ref: "#/components/schemas/Kind"}}
         - {name: day, in: path, schema: {type: string, format: date}}
@@ -64,7 +64,7 @@ func TestParseV3(t *testing.T) {
 		t.Errorf("params: %v", r)
 	}
 	w := strings.Join(d.Warnings, "\n")
-	for _, s := range []string{`"/v2"`, "x-expose must be", "external reference"} {
+	for _, s := range []string{`"/v2"`, "x-autoroute-expose must be", "external reference"} {
 		if !strings.Contains(w, s) {
 			t.Errorf("warnings lack %q: %s", s, w)
 		}
@@ -127,5 +127,15 @@ func TestFetch(t *testing.T) {
 	}
 	if _, err := NewFetcher(50*time.Millisecond).Fetch(context.Background(), s.URL+"/slow"); err == nil {
 		t.Error("no timeout")
+	}
+}
+
+func TestUnknownFields(t *testing.T) {
+	d, err := Parse([]byte(`{"openapi":"3.0.0","paths":{"/a":{"x-autoroute-exposed":true,"get":{"x-autoroute-expsoe":true,"x-other":1}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Operations[0].Expose != nil || len(d.Warnings) != 2 {
+		t.Errorf("%+v %q", d.Operations[0], d.Warnings)
 	}
 }

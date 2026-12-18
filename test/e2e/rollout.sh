@@ -21,7 +21,7 @@ document() {
   local out='' p x
   for p in "$@"; do
     x=true; [ "${p#-}" = "$p" ] || { x=false; p=${p#-}; }
-    out+="${out:+,}\"$p\":{\"get\":{\"x-expose\":$x}}"
+    out+="${out:+,}\"$p\":{\"get\":{\"x-autoroute-expose\":$x}}"
   done
   printf '{"openapi":"3.0.0","paths":{%s}}' "$out"
 }
