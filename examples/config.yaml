@@ -24,6 +24,8 @@ services:
     paramPatterns: {"*Id": uuid}
     extraPaths:
       - {type: PathPrefix, value: /socket.io}
+      - {type: PathPrefix, value: /events, timeouts: {request: 0s}}
+    timeouts: {request: 60s}
     # 404 for the rest, also if a frontend answers on / of the same host
     denyPrefixes: [/orders, /internal]
 

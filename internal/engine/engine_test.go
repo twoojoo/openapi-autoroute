@@ -569,3 +569,32 @@ func TestDenyPrefixes(t *testing.T) {
 	w.cycle()
 	w.want("GET /b")
 }
+
+func TestTimeouts(t *testing.T) {
+	w := newWorld(t, svc("a", "timeouts: {request: 90s}", "extraPaths: [{value: /live, timeouts: {request: 0s}}, {value: /ws}]", "denyPrefixes: [/]"))
+	w.docs["a"] = doc("GET /x")
+	w.cycle()
+	got := map[string]string{}
+	for _, r := range w.f.routes {
+		for _, rule := range r.Spec.Rules {
+			limit := "gateway"
+			if rule.Timeouts != nil {
+				limit = string(*rule.Timeouts.Request)
+			}
+			for _, m := range rule.Matches {
+				got[*m.Path.Value] = limit
+			}
+		}
+	}
+	want := map[string]string{"/x": "90s", "/ws": "90s", "/live": "0s", "/": "gateway"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v", got)
+	}
+	w.config(svc("a"))
+	w.cycle()
+	for _, r := range w.f.routes {
+		if r.Spec.Rules[0].Timeouts != nil {
+			t.Fatal("the timeout stayed")
+		}
+	}
+}

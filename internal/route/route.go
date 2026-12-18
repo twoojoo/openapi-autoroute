@@ -4,6 +4,8 @@ package route
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,9 +48,17 @@ func Labels(instance, service string) map[string]string {
 func Extra(paths []config.ExtraPath) []expose.Endpoint {
 	var out []expose.Endpoint
 	for _, p := range paths {
-		out = append(out, expose.Endpoint{Template: "extra:" + p.Type + ":" + p.Value, Type: p.Type, Value: p.Value})
+		out = append(out, expose.Endpoint{Template: "extra:" + p.Type + ":" + p.Value, Type: p.Type, Value: p.Value, Timeout: Timeout(p.Timeouts)})
 	}
 	return out
+}
+
+// Timeout is the request timeout, empty when not set.
+func Timeout(t config.Timeouts) string {
+	if t.Request == nil {
+		return ""
+	}
+	return string(*t.Request)
 }
 
 // Build spreads the endpoints over as many routes as the Gateway API limits
@@ -109,14 +119,12 @@ func Build(svc config.Service, instance string, eps []expose.Endpoint, ops []sta
 	var out []gwv1.HTTPRoute
 	for n, ts := range byShard {
 		c := content{Templates: ts}
-		var matches []gwv1.HTTPRouteMatch
+		var placed []expose.Endpoint
 		for _, t := range ts {
-			for _, e := range units[t] {
-				matches = append(matches, toMatch(e))
-			}
+			placed = append(placed, units[t]...)
 			c.Ops = append(c.Ops, opsOf[t]...)
 		}
-		out = append(out, build(svc, instance, n, matches, c))
+		out = append(out, build(svc, instance, n, placed, c))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -134,11 +142,11 @@ func Deny(svc config.Service, instance string) []gwv1.HTTPRoute {
 	if len(svc.DenyPrefixes) == 0 {
 		return nil
 	}
-	var matches []gwv1.HTTPRouteMatch
+	var denied []expose.Endpoint
 	for _, p := range svc.DenyPrefixes {
-		matches = append(matches, toMatch(expose.Endpoint{Type: expose.Prefix, Value: p}))
+		denied = append(denied, expose.Endpoint{Type: expose.Prefix, Value: p})
 	}
-	r := build(svc, instance, 0, matches, content{})
+	r := build(svc, instance, 0, denied, content{})
 	r.Name = DenyName(svc.Name)
 	for i := range r.Spec.Rules {
 		r.Spec.Rules[i].BackendRefs = nil
@@ -155,7 +163,7 @@ func Deny(svc config.Service, instance string) []gwv1.HTTPRoute {
 // IsDeny tells whether a route was built by Deny.
 func IsDeny(r gwv1.HTTPRoute) bool { return r.Name == DenyName(r.Labels[ServiceLabel]) }
 
-func build(svc config.Service, instance string, n int, matches []gwv1.HTTPRouteMatch, c content) gwv1.HTTPRoute {
+func build(svc config.Service, instance string, n int, eps []expose.Endpoint, c content) gwv1.HTTPRoute {
 	raw, _ := json.Marshal(c)
 	r := gwv1.HTTPRoute{
 		TypeMeta: metav1.TypeMeta{APIVersion: gwv1.GroupVersion.String(), Kind: "HTTPRoute"},
@@ -188,12 +196,18 @@ func build(svc config.Service, instance string, n int, matches []gwv1.HTTPRouteM
 		},
 		Weight: ptr(int32(1)),
 	}}
-	for len(matches) > 0 {
-		k := min(len(matches), matchesPerRule)
-		r.Spec.Rules = append(r.Spec.Rules, gwv1.HTTPRouteRule{
-			Matches: matches[:k], BackendRefs: []gwv1.HTTPBackendRef{backend},
-		})
-		matches = matches[k:]
+	byTimeout := map[string][]gwv1.HTTPRouteMatch{}
+	for _, e := range eps {
+		byTimeout[e.Timeout] = append(byTimeout[e.Timeout], toMatch(e))
+	}
+	for _, t := range slices.Sorted(maps.Keys(byTimeout)) {
+		for matches := range slices.Chunk(byTimeout[t], matchesPerRule) {
+			rule := gwv1.HTTPRouteRule{Matches: matches, BackendRefs: []gwv1.HTTPBackendRef{backend}}
+			if t != "" {
+				rule.Timeouts = &gwv1.HTTPRouteTimeouts{Request: ptr(gwv1.Duration(t))}
+			}
+			r.Spec.Rules = append(r.Spec.Rules, rule)
+		}
 	}
 	return r
 }

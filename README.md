@@ -98,6 +98,7 @@ Under `defaults` or in a service:
 | `maxRemovalPercent` | `50` | If more than this share would go at once, nothing goes until you confirm. Up to 5 removals are always allowed |
 | `settle` | `5m` | How long the document must keep showing a more permissive version of an operation it already had (private to public, or a parameter that lost its format) before it is believed. At least 3 reads in a row |
 | `strict` | `false` | Do not publish operations with a parameter of unknown format. Recommended: such a parameter may also match paths missing from the document. `any` in `paramPatterns` is an answer too |
+| `timeouts.request` | gateway | Whole time a request may take, such as `120s`; `0s` is no limit. When not set the gateway decides: 15 seconds on Envoy Gateway 1.7, then a 504 |
 | `preflight` | `true` | Also route `OPTIONS` on public paths, for CORS |
 | `paramPatterns` | | What path parameters contain, by name: `{"*Id": uuid}`. Values: `uuid`, `integer`, `number`, `date`, `boolean`, `any` |
 
@@ -109,7 +110,7 @@ Only in a service:
 | `spec.path` or `spec.url` | Where the document is: a path on the service, or a full address |
 | `exclude` | Paths never published, whatever the document says: `/internal/**`, `/users/*/secrets` |
 | `denyPrefixes` | Answer 404 for everything under these prefixes that is not published, such as `[/api]`. Needed when another route catches the rest of the host, typically a frontend on `/`. Envoy Gateway only |
-| `extraPaths` | Paths that are not in the document, such as WebSockets: `{type: PathPrefix, value: /socket.io}` |
+| `extraPaths` | Paths that are not in the document, such as WebSockets: `{type: PathPrefix, value: /socket.io}`. Each can have its own `timeouts` |
 
 A full example is in [examples/config.yaml](examples/config.yaml).
 
@@ -159,6 +160,20 @@ Read [docs/security.md](docs/security.md) for what this does and does not protec
 - Greedy parameters (`{path*}`) and external `$ref`s are skipped, and reported.
 - A changed document is noticed within one `interval`.
 
+## Performance
+
+Measured by `make scale` on a laptop, with one Envoy and generated documents, against a single
+prefix route to the same service:
+
+| Operations | Routes | Change live after | Median latency | Envoy memory |
+|---|---|---|---|---|
+| 250 | 3 | 2 s | 1.3 → 1.5 ms | 34 MiB |
+| 1000 | 8 | 3 s | 1.3 → 1.8 ms | 60 MiB |
+| 3000 | 21 | 16 s | 1.3 → 3.3 ms | 129 MiB |
+
+With `interval: 2s`; add yours. Open WebSockets survive route changes, and a request timeout does not
+cut them.
+
 ## Metrics
 
 On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operations`,
@@ -173,6 +188,7 @@ On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operat
 make test   # vet, unit and property tests
 make fuzz   # a minute of fuzzing
 make e2e    # throwaway k3s in Docker with Envoy Gateway
+make scale  # large documents: correctness, latency, memory
 ```
 
 ## License

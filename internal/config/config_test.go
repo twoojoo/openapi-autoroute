@@ -28,7 +28,8 @@ services:
     preflight: false
     paramPatterns: {slug: any}
     exclude: ["/internal/**", "/a/*/b", "/o/{id}"]
-    extraPaths: [{value: /socket.io}]
+    extraPaths: [{value: /socket.io}, {value: /export, timeouts: {request: 0s}}]
+    timeouts: {request: 90500ms}
     denyPrefixes: [/api]
     strict: true
     settle: 1m
@@ -55,6 +56,9 @@ func TestDefaultsAndOverrides(t *testing.T) {
 	if *o.Strict || o.Settle.Std() != 5*time.Minute || !*g.Strict || g.Settle.Std() != time.Minute || g.DenyPrefixes[0] != "/api" {
 		t.Errorf("strict, settle, denyPrefixes: %+v %+v", o, g)
 	}
+	if o.Timeouts.Request != nil || *g.Timeouts.Request != "90s500ms" || *g.ExtraPaths[0].Timeouts.Request != "90s500ms" || *g.ExtraPaths[1].Timeouts.Request != "0s" {
+		t.Errorf("timeouts: %+v %+v", o.Timeouts, g)
+	}
 	if _, leaked := o.ParamPatterns["slug"]; leaked {
 		t.Error("a service setting leaked into another")
 	}
@@ -74,6 +78,8 @@ func TestRefuses(t *testing.T) {
 		{"/a/*/b", "/a/**/b", "only at the end"},
 		{"/a/*/b", "/a/x*", "whole path segment"},
 		{"slug: any", "slug: regex", "not valid"},
+		{"request: 0s", "request: -1s", "between 0s and 24h"},
+		{"request: 0s", "request: 30", "not a duration"},
 		{"value: /socket.io", "value: socket", "not a valid path"},
 		{"denyPrefixes: [/api]", "denyPrefixes: [api]", "not a valid path"},
 		{"denyPrefixes: [/api]", "denyPrefixes: [/socket.io/]", "also in the extraPaths of service catalog"},

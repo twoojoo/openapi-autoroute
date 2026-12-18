@@ -1,6 +1,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 
-.PHONY: build test fuzz chart e2e image
+.PHONY: build test fuzz chart e2e scale image
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X main.version=$(VERSION)' -o openapi-autoroute ./cmd/openapi-autoroute
@@ -22,6 +22,10 @@ chart:
 # Needs Docker, kubectl, helm and curl. KEEP=1 leaves the cluster running.
 e2e:
 	test/e2e/run.sh
+
+# Add SPEC=openapi.json to try your own document.
+scale:
+	test/e2e/scale.sh
 
 image:
 	docker build --build-arg VERSION=$(VERSION) -t openapi-autoroute:$(VERSION) .

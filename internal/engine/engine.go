@@ -211,6 +211,7 @@ func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, p
 	// an exclusion must work while the service is down.
 	eps, skipped := expose.Build(state.Operations(next.Ops), expose.Options{
 		Exclude: svc.Exclude, ParamPatterns: svc.ParamPatterns, Preflight: *svc.Preflight, Strict: *svc.Strict,
+		Timeout: route.Timeout(svc.Timeouts),
 	})
 	r.Skipped = skipped
 	for _, ep := range append(route.Extra(svc.ExtraPaths), eps...) {

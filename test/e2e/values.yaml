@@ -14,7 +14,11 @@ config:
         - /internal/**
       hostnames: [api.example.com, app.example.com]
       denyPrefixes: [/orders, /internal]
-      extraPaths: [{type: PathPrefix, value: /ws}]
+      timeouts: {request: 4s}
+      extraPaths:
+        - {type: PathPrefix, value: /ws}
+        - {type: PathPrefix, value: /old}
+        - {type: PathPrefix, value: /live, timeouts: {request: 0s}}
     - name: catalog
       namespace: shop
       port: 80

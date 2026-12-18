@@ -32,6 +32,8 @@ type Endpoint struct {
 	Method   string
 	Type     string
 	Value    string
+	// Timeout of the request, empty when left to the gateway.
+	Timeout string
 }
 
 // Skipped is a public operation that was not published.
@@ -44,6 +46,7 @@ type Options struct {
 	ParamPatterns map[string]string
 	Preflight     bool
 	Strict        bool
+	Timeout       string
 }
 
 // Excluded tells whether an exclude pattern covers the path template.
@@ -156,9 +159,9 @@ func Build(ops []Operation, opt Options) ([]Endpoint, []Skipped) {
 			skipped = append(skipped, Skipped{o.Method, o.Path, err.Error()})
 			continue
 		}
-		add(Endpoint{o.Path, o.Method, typ, value})
+		add(Endpoint{o.Path, o.Method, typ, value, opt.Timeout})
 		if opt.Preflight && !declaresOptions[o.Path] {
-			add(Endpoint{o.Path, "OPTIONS", typ, value})
+			add(Endpoint{o.Path, "OPTIONS", typ, value, opt.Timeout})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

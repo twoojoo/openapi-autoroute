@@ -27,7 +27,7 @@ spec:
   parentRefs: [{name: public, namespace: gateways}]
   hostnames: [api.example.com]
   rules:
-    - matches: [{path: {type: PathPrefix, value: /ws}}]
+    - matches: [{path: {type: PathPrefix, value: /old}}]
       backendRefs: [{name: orders, port: 80}]
 ---
 apiVersion: apps/v1

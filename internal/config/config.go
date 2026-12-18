@@ -54,6 +54,8 @@ type Settings struct {
 	// Settle is how long the document must keep showing a more permissive
 	// version of an operation it already had, before it is believed.
 	Settle Duration `yaml:"settle"`
+	// Timeouts are left to the gateway when not set.
+	Timeouts Timeouts `yaml:"timeouts"`
 	// Strict leaves out operations with a parameter of unknown format.
 	Strict *bool `yaml:"strict"`
 }
@@ -92,6 +94,36 @@ type Removal struct {
 type ExtraPath struct {
 	Type  string `yaml:"type"`
 	Value string `yaml:"value"`
+	// Timeouts defaults to those of the service.
+	Timeouts Timeouts `yaml:"timeouts"`
+}
+
+type Timeouts struct {
+	// Request is the whole time a request may take; 0s means no limit.
+	Request *Limit `yaml:"request"`
+}
+
+// Limit is a duration in the form Gateway API writes it. Zero is allowed.
+type Limit string
+
+func (l *Limit) UnmarshalYAML(n *yaml.Node) error {
+	v, err := time.ParseDuration(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %q is not a duration (use 30s, 5m, or 0s for no limit)", n.Line, n.Value)
+	}
+	if v < 0 || v > 24*time.Hour || v%time.Millisecond != 0 {
+		return fmt.Errorf("line %d: must be between 0s and 24h, in whole milliseconds", n.Line)
+	}
+	s, ms := v/time.Second, v%time.Second/time.Millisecond
+	switch {
+	case ms == 0:
+		*l = Limit(fmt.Sprintf("%ds", s))
+	case s == 0:
+		*l = Limit(fmt.Sprintf("%dms", ms))
+	default:
+		*l = Limit(fmt.Sprintf("%ds%dms", s, ms))
+	}
+	return nil
 }
 
 type Duration time.Duration
@@ -179,6 +211,7 @@ func (c *Config) setDefaults() {
 			s.Preflight = d.Preflight
 		}
 		def(&s.Settle, d.Settle)
+		def(&s.Timeouts.Request, d.Timeouts.Request)
 		if s.Strict == nil {
 			s.Strict = d.Strict
 		}
@@ -192,6 +225,7 @@ func (c *Config) setDefaults() {
 		s.ParamPatterns = merged
 		for j := range s.ExtraPaths {
 			def(&s.ExtraPaths[j].Type, "PathPrefix")
+			def(&s.ExtraPaths[j].Timeouts.Request, s.Timeouts.Request)
 		}
 	}
 }
@@ -301,11 +335,19 @@ func (c *Config) validate() error {
 				bad("%s: exclude %q: %w", at, e, err)
 			}
 		}
+		limits := map[Limit]bool{}
 		for _, e := range s.ExtraPaths {
+			if r := e.Timeouts.Request; r != nil {
+				limits[*r] = true
+			}
 			oneOf(at+": extraPaths type", e.Type, "Exact", "PathPrefix")
 			if !pathChars.MatchString(e.Value) || strings.Contains(e.Value, "//") {
 				bad("%s: extraPaths value %q is not a valid path", at, e.Value)
 			}
+		}
+		// Each needs a rule of its own, and a route has 16.
+		if len(limits) > 10 {
+			bad("%s: at most 10 different timeouts are allowed in extraPaths", at)
 		}
 		if len(s.DenyPrefixes) > 16 {
 			bad("%s: at most 16 denyPrefixes are allowed", at)
