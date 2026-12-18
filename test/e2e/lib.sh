@@ -57,7 +57,7 @@ within() { # SECONDS STATUS PATH: the status appears in time
     if [ $SECONDS -ge $end ]; then bad "GET $3: still $got after $1s, want $2"; return; fi; sleep 0.5
   done; ok "$2 GET $3 within $1s"
 }
-publish() { curl -fs -X PUT --data-binary @- "http://$IP:$ORDERS/openapi.json"; }
+publish() { curl -fs --retry 20 --retry-delay 1 --retry-connrefused -X PUT --data-binary @- "http://$IP:$ORDERS/openapi.json"; }
 install() { helm upgrade --install oa charts/openapi-autoroute -n autoroute --create-namespace \
   --set image.repository=${IMG%:*},image.tag=${IMG#*:},podAnnotations.t="t$RANDOM" -f test/e2e/values.yaml "$@" --wait --timeout 2m >/dev/null; }
 log() { kubectl -n autoroute logs deploy/oa-openapi-autoroute "$@"; }
