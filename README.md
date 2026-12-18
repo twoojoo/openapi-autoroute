@@ -63,7 +63,8 @@ failed releases work the same way. See [docs/rollouts.md](docs/rollouts.md).
          spec: {path: /openapi.json}
    ```
 
-3. Preview it on your machine. No cluster needed:
+3. Preview it on your machine. No cluster needed, only Go
+   (`go install github.com/twoojoo/openapi-autoroute/cmd/openapi-autoroute@latest`) or the container image:
 
    ```console
    $ openapi-autoroute plan --config config.yaml --spec orders=openapi.json
