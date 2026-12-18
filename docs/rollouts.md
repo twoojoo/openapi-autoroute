@@ -89,6 +89,16 @@ with the reason (`kubectl describe pod`); `autoroute_gated_pods` counts them.
 The controller opens the gate when the gateway has accepted the routes, plus two seconds for the proxies
 to receive them. Gateway API has no way to tell when they have.
 
+## One replica or two
+
+Traffic never goes through the controller, so a second replica only shortens the time without one. A crash or
+an upgrade takes seconds either way. When a node dies, Kubernetes waits about five minutes before it moves the
+pod; a second replica takes over in about 20 seconds.
+
+A release in those minutes, without the gate, reaches pods whose routes nobody updates: a path that became
+private **stays reachable**. With the gate, new pods do not start at all. So use two in production, and always
+with the gate. One is enough elsewhere.
+
 ## What you still need
 
 - **Graceful shutdown.** A pod that stops at once drops requests, whatever the routes say. Add

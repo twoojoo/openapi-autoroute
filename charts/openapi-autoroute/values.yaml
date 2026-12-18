@@ -13,7 +13,7 @@ config: {}
 instance: ""
 
 # With 2 or more, one replica works and the others wait for its lease. Use 2
-# with rollout.readinessGate: without a controller no new pod gets ready.
+# in production, and always with rollout.readinessGate: see docs/rollouts.md.
 replicas: 1
 
 # With 2 or more replicas: node maintenance stops one at a time.
