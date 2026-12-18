@@ -1,0 +1,10 @@
+{{- if not .Values.config.services }}{{ fail "config.services is required" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "oa.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "oa.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- toYaml .Values.config | nindent 4 }}

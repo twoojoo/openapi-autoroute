@@ -1,0 +1,10 @@
+apiVersion: v2
+name: openapi-autoroute
+description: Publishes the operations of your OpenAPI documents as Gateway API HTTPRoutes.
+type: application
+version: 0.1.0
+appVersion: 0.1.0
+home: https://github.com/twoojoo/openapi-autoroute
+sources: [https://github.com/twoojoo/openapi-autoroute]
+keywords: [openapi, gateway-api, httproute, api-gateway]
+maintainers: [{name: twoojoo, url: https://github.com/twoojoo}]

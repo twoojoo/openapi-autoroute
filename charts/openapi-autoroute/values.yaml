@@ -1,0 +1,46 @@
+# The configuration file, see the README. Required.
+config: {}
+#  defaults:
+#    parentRefs: [{name: public, namespace: gateways, sectionName: https}]
+#    hostnames: [api.example.com]
+#  services:
+#    - name: orders
+#      namespace: shop
+#      port: 80
+#      spec: {path: /openapi.json}
+
+# Separates several installations in one cluster. Defaults to the release name.
+instance: ""
+
+# With 2 or more, one replica works and the others wait for its lease.
+replicas: 1
+
+image:
+  repository: ghcr.io/twoojoo/openapi-autoroute
+  tag: ""  # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+rbac:
+  # The controller may write routes only in the namespaces of the configured
+  # services. List here namespaces whose services you removed or moved, until
+  # their routes are gone.
+  extraNamespaces: []
+
+serviceAccount:
+  annotations: {}
+
+resources:
+  requests: {cpu: 10m, memory: 32Mi}
+  limits: {memory: 128Mi}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Needs the Prometheus Operator.
+podMonitor:
+  enabled: false
+  labels: {}

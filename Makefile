@@ -1,0 +1,27 @@
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
+
+.PHONY: build test fuzz chart e2e image
+
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X main.version=$(VERSION)' -o openapi-autoroute ./cmd/openapi-autoroute
+
+test:
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo 'run gofmt -w .'; exit 1; }
+	go vet ./...
+	go test -race -short ./...
+	go test ./internal/expose
+
+fuzz:
+	go test -run xxx -fuzz FuzzNotWords -fuzztime 30s ./internal/expose
+	go test -run xxx -fuzz FuzzParse -fuzztime 30s ./internal/spec
+
+chart:
+	helm lint charts/openapi-autoroute -f test/e2e/values.yaml
+	helm template oa charts/openapi-autoroute -f test/e2e/values.yaml --set replicas=2,podMonitor.enabled=true >/dev/null
+
+# Needs Docker, kubectl, helm and curl. KEEP=1 leaves the cluster running.
+e2e:
+	test/e2e/run.sh
+
+image:
+	docker build --build-arg VERSION=$(VERSION) -t openapi-autoroute:$(VERSION) .

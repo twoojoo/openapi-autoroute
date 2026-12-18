@@ -1,0 +1,207 @@
+// Package route turns endpoints into HTTPRoute objects.
+package route
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/twoojoo/openapi-autoroute/internal/config"
+	"github.com/twoojoo/openapi-autoroute/internal/expose"
+	"github.com/twoojoo/openapi-autoroute/internal/state"
+)
+
+const (
+	ManagedByLabel = "app.kubernetes.io/managed-by"
+	ManagedBy      = "openapi-autoroute"
+	InstanceLabel  = "autoroute.twoojoo.github.io/instance"
+	ServiceLabel   = "autoroute.twoojoo.github.io/service"
+	// ContentAnnotation records what a route holds: it keeps paths on the same
+	// route across updates, and rebuilds the state if that is lost.
+	ContentAnnotation = "autoroute.twoojoo.github.io/content"
+
+	matchesPerRule  = 64
+	matchesPerRoute = 128
+)
+
+type content struct {
+	Templates []string   `json:"templates"`
+	Ops       []state.Op `json:"ops,omitempty"`
+}
+
+// Labels identifies the objects of one instance of the controller.
+func Labels(instance, service string) map[string]string {
+	return map[string]string{ManagedByLabel: ManagedBy, InstanceLabel: instance, ServiceLabel: service}
+}
+
+// Extra converts the extraPaths of the configuration.
+func Extra(paths []config.ExtraPath) []expose.Endpoint {
+	var out []expose.Endpoint
+	for _, p := range paths {
+		out = append(out, expose.Endpoint{Template: "extra:" + p.Type + ":" + p.Value, Type: p.Type, Value: p.Value})
+	}
+	return out
+}
+
+// Build spreads the endpoints over as many routes as the Gateway API limits
+// require. A path stays on the route it already is on: moving it would leave
+// it unrouted between the two updates.
+func Build(svc config.Service, instance string, eps []expose.Endpoint, ops []state.Op, live []gwv1.HTTPRoute) []gwv1.HTTPRoute {
+	units := map[string][]expose.Endpoint{}
+	for _, e := range eps {
+		units[e.Template] = append(units[e.Template], e)
+	}
+	templates := make([]string, 0, len(units))
+	for t := range units {
+		templates = append(templates, t)
+	}
+	sort.Strings(templates)
+
+	shard := map[string]int{}
+	load := map[int]int{}
+	place := func(t string, n int) bool {
+		if load[n]+len(units[t]) > matchesPerRoute {
+			return false
+		}
+		shard[t] = n
+		load[n] += len(units[t])
+		return true
+	}
+	for n := range len(live) + 1 {
+		for _, l := range live {
+			if l.Namespace != svc.Namespace || l.Name != Name(svc.Name, n) {
+				continue
+			}
+			for _, t := range read(l).Templates {
+				if _, done := shard[t]; !done && len(units[t]) > 0 {
+					place(t, n)
+				}
+			}
+		}
+	}
+	for _, t := range templates {
+		if _, done := shard[t]; done {
+			continue
+		}
+		for n := 0; !place(t, n); n++ {
+		}
+	}
+
+	byShard := map[int][]string{}
+	for _, t := range templates {
+		byShard[shard[t]] = append(byShard[shard[t]], t)
+	}
+	opsOf := map[string][]state.Op{}
+	for _, o := range ops {
+		if o.Public {
+			o.MissingSince = nil
+			opsOf[o.Path] = append(opsOf[o.Path], o)
+		}
+	}
+	var out []gwv1.HTTPRoute
+	for n, ts := range byShard {
+		c := content{Templates: ts}
+		var matches []gwv1.HTTPRouteMatch
+		for _, t := range ts {
+			for _, e := range units[t] {
+				matches = append(matches, toMatch(e))
+			}
+			c.Ops = append(c.Ops, opsOf[t]...)
+		}
+		out = append(out, build(svc, instance, n, matches, c))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func Name(service string, n int) string { return fmt.Sprintf("autoroute-%s-%d", service, n) }
+
+func build(svc config.Service, instance string, n int, matches []gwv1.HTTPRouteMatch, c content) gwv1.HTTPRoute {
+	raw, _ := json.Marshal(c)
+	r := gwv1.HTTPRoute{
+		TypeMeta: metav1.TypeMeta{APIVersion: gwv1.GroupVersion.String(), Kind: "HTTPRoute"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: Name(svc.Name, n), Namespace: svc.Namespace,
+			Labels:      Labels(instance, svc.Name),
+			Annotations: map[string]string{ContentAnnotation: string(raw)},
+		},
+	}
+	// Defaulted fields are spelled out so that a live route compares equal.
+	for _, p := range svc.ParentRefs {
+		ref := gwv1.ParentReference{
+			Group: ptr(gwv1.Group(gwv1.GroupName)), Kind: ptr(gwv1.Kind("Gateway")), Name: gwv1.ObjectName(p.Name),
+		}
+		if p.Namespace != "" {
+			ref.Namespace = ptr(gwv1.Namespace(p.Namespace))
+		}
+		if p.SectionName != "" {
+			ref.SectionName = ptr(gwv1.SectionName(p.SectionName))
+		}
+		r.Spec.ParentRefs = append(r.Spec.ParentRefs, ref)
+	}
+	for _, h := range svc.Hostnames {
+		r.Spec.Hostnames = append(r.Spec.Hostnames, gwv1.Hostname(h))
+	}
+	backend := gwv1.HTTPBackendRef{BackendRef: gwv1.BackendRef{
+		BackendObjectReference: gwv1.BackendObjectReference{
+			Group: ptr(gwv1.Group("")), Kind: ptr(gwv1.Kind("Service")),
+			Name: gwv1.ObjectName(svc.Service), Port: ptr(gwv1.PortNumber(svc.Port)),
+		},
+		Weight: ptr(int32(1)),
+	}}
+	for len(matches) > 0 {
+		k := min(len(matches), matchesPerRule)
+		r.Spec.Rules = append(r.Spec.Rules, gwv1.HTTPRouteRule{
+			Matches: matches[:k], BackendRefs: []gwv1.HTTPBackendRef{backend},
+		})
+		matches = matches[k:]
+	}
+	return r
+}
+
+func toMatch(e expose.Endpoint) gwv1.HTTPRouteMatch {
+	m := gwv1.HTTPRouteMatch{Path: &gwv1.HTTPPathMatch{Type: ptr(gwv1.PathMatchType(e.Type)), Value: ptr(e.Value)}}
+	if e.Method != "" {
+		m.Method = ptr(gwv1.HTTPMethod(e.Method))
+	}
+	return m
+}
+
+func read(r gwv1.HTTPRoute) content {
+	var c content
+	_ = json.Unmarshal([]byte(r.Annotations[ContentAnnotation]), &c)
+	return c
+}
+
+// Recover rebuilds the known operations of a service from its routes.
+func Recover(routes []gwv1.HTTPRoute) []state.Op {
+	var ops []state.Op
+	for _, r := range routes {
+		ops = append(ops, read(r).Ops...)
+	}
+	state.Sort(ops)
+	return ops
+}
+
+// Matches lists "METHOD value" for every match, to describe a change.
+func Matches(r gwv1.HTTPRoute) map[string]bool {
+	out := map[string]bool{}
+	for _, rule := range r.Spec.Rules {
+		for _, m := range rule.Matches {
+			method, value := "*", "/"
+			if m.Method != nil {
+				method = string(*m.Method)
+			}
+			if m.Path != nil && m.Path.Value != nil {
+				value = *m.Path.Value
+			}
+			out[method+" "+value] = true
+		}
+	}
+	return out
+}
+
+func ptr[T any](v T) *T { return &v }

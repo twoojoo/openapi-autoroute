@@ -1,0 +1,64 @@
+# Security model
+
+openapi-autoroute decides which paths of your services the gateway forwards. It reduces what is
+reachable; it is not an access control system.
+
+## Who can make something public
+
+Anyone who can change the document a service serves, or the configuration. With `expose: marked`
+this takes an explicit `x-expose: true`. With `expose: all` every new operation is public as soon
+as it is deployed. `exclude` always wins over the document, so platform teams can set limits that
+application teams cannot lift.
+
+## Private paths matched by a public parameter
+
+A gateway matches `/orders/{id}` with a regular expression, and `/orders/export` matches it too.
+For every public operation the controller looks for private operations, with the same method, that
+the same request could reach, and removes their names from the expression. In that segment it also
+refuses:
+
+- other letter cases (`/orders/Export`), because some frameworks ignore case;
+- `%`, because the service would decode `%65xport` after the gateway let it through;
+- `;`, because some frameworks drop what follows it;
+- the word followed by a dot (`export.json`), because some frameworks treat it as a format.
+
+So identifiers containing `%` or `;` do not work in a parameter that has private siblings. Give the
+parameter a format, and the restriction disappears.
+
+If the private path cannot be excluded exactly (it overlaps on several parameters, has the same
+shape, or the expression would exceed the 1024 characters Gateway API allows) the public operation
+is **not published**, and the reason is logged.
+
+A private operation that leaves the document keeps being excluded for the removal grace period:
+during a rollout the old pods still serve it.
+
+## What it cannot know
+
+- **Endpoints missing from the document.** If `/orders/debug` exists but is not documented, a public
+  `/orders/{id}` reaches it. List it in `exclude`, or give the parameter a format.
+- **`extraPaths`** are published as written, without any of the checks above.
+- **Routes managed by others.** A prefix route to the same service makes the filter pointless. The
+  controller warns about those it finds, if `conflictCheck` is on.
+- **Other ways in**, such as a `LoadBalancer` service or another ingress.
+
+## Expected from the gateway
+
+Path normalisation must be on: `/orders/x/../export` has to be resolved before matching. Envoy
+Gateway does it by default.
+
+Escaped slashes (`%2F`) must be rejected or decoded before matching. Otherwise, if your service
+decodes them before routing, `/orders/1%2Fsecret` would pass as an `/orders/{id}`. Envoy Gateway
+redirects them to the decoded path by default.
+
+The end-to-end test covers both on Envoy Gateway. Check them on any other gateway.
+
+## The controller itself
+
+- It only writes `HTTPRoute`s carrying its own labels, in the namespaces of the configured services,
+  and `ConfigMap`s and a `Lease` in its own namespace.
+- The role lets it read the other `ConfigMap`s of its namespace: give it a namespace of its own.
+- Documents are limited to 20 MiB. Redirects to other hosts and external `$ref`s are refused.
+- Documents are downloaded without credentials. If yours must not be public, serve it only inside
+  the cluster: the document itself is not routed unless you expose it.
+
+To report a vulnerability see [SECURITY.md](../SECURITY.md).

@@ -1,0 +1,316 @@
+// Package config loads and validates the YAML configuration file.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	ModeEnforce = "enforce"
+	ModeObserve = "observe"
+
+	ExposeMarked = "marked"
+	ExposeAll    = "all"
+
+	RemovalDelayed   = "delayed"
+	RemovalImmediate = "immediate"
+	RemovalManual    = "manual"
+)
+
+// ParamKinds are the values accepted in paramPatterns.
+var ParamKinds = []string{"any", "uuid", "integer", "number", "date", "boolean"}
+
+type Config struct {
+	Interval Duration `yaml:"interval"`
+	Timeout  Duration `yaml:"timeout"`
+	Mode     string   `yaml:"mode"`
+	// ConflictCheck lists every HTTPRoute in the cluster to warn about routes
+	// that already expose the same paths.
+	ConflictCheck *bool     `yaml:"conflictCheck"`
+	Defaults      Settings  `yaml:"defaults"`
+	Services      []Service `yaml:"services"`
+}
+
+// Settings can be set under defaults and overridden by each service.
+type Settings struct {
+	ParentRefs        []ParentRef       `yaml:"parentRefs"`
+	Hostnames         []string          `yaml:"hostnames"`
+	Expose            string            `yaml:"expose"`
+	Removal           Removal           `yaml:"removal"`
+	MaxRemovalPercent *int              `yaml:"maxRemovalPercent"`
+	Preflight         *bool             `yaml:"preflight"`
+	ParamPatterns     map[string]string `yaml:"paramPatterns"`
+}
+
+type Service struct {
+	Name      string `yaml:"name"`
+	Namespace string `yaml:"namespace"`
+	// Service is the Kubernetes Service name; defaults to Name.
+	Service    string      `yaml:"service"`
+	Port       int         `yaml:"port"`
+	Spec       SpecSource  `yaml:"spec"`
+	Exclude    []string    `yaml:"exclude"`
+	ExtraPaths []ExtraPath `yaml:"extraPaths"`
+	Settings   `yaml:",inline"`
+}
+
+// SpecSource says where the OpenAPI document is: exactly one field is set.
+type SpecSource struct {
+	Path string `yaml:"path"`
+	URL  string `yaml:"url"`
+}
+
+type ParentRef struct {
+	Name        string `yaml:"name"`
+	Namespace   string `yaml:"namespace"`
+	SectionName string `yaml:"sectionName"`
+}
+
+type Removal struct {
+	Policy string   `yaml:"policy"`
+	After  Duration `yaml:"after"`
+}
+
+type ExtraPath struct {
+	Type  string `yaml:"type"`
+	Value string `yaml:"value"`
+}
+
+type Duration time.Duration
+
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	v, err := time.ParseDuration(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %q is not a duration (use 30s, 5m)", n.Line, n.Value)
+	}
+	if v <= 0 {
+		return fmt.Errorf("line %d: duration must be positive", n.Line)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+// SpecURL is the address the document is downloaded from.
+func (s Service) SpecURL() string {
+	if s.Spec.URL != "" {
+		return s.Spec.URL
+	}
+	return fmt.Sprintf("http://%s.%s.svc:%d%s", s.Service, s.Namespace, s.Port, s.Spec.Path)
+}
+
+func Load(file string) (*Config, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
+}
+
+// Parse rejects unknown fields: a typo must not silently change what is public.
+func Parse(b []byte) (*Config, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	var c Config
+	if err := dec.Decode(&c); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("empty configuration")
+		}
+		return nil, err
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("only one YAML document is allowed")
+	}
+	c.setDefaults()
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (c *Config) setDefaults() {
+	def(&c.Interval, Duration(30*time.Second))
+	def(&c.Timeout, Duration(10*time.Second))
+	def(&c.Mode, ModeEnforce)
+	defPtr(&c.ConflictCheck, true)
+	d := &c.Defaults
+	def(&d.Expose, ExposeMarked)
+	def(&d.Removal.Policy, RemovalDelayed)
+	def(&d.Removal.After, Duration(5*time.Minute))
+	defPtr(&d.MaxRemovalPercent, 50)
+	defPtr(&d.Preflight, true)
+	for i := range c.Services {
+		s := &c.Services[i]
+		def(&s.Service, s.Name)
+		if s.ParentRefs == nil {
+			s.ParentRefs = d.ParentRefs
+		}
+		if s.Hostnames == nil {
+			s.Hostnames = d.Hostnames
+		}
+		def(&s.Expose, d.Expose)
+		def(&s.Removal.Policy, d.Removal.Policy)
+		def(&s.Removal.After, d.Removal.After)
+		if s.MaxRemovalPercent == nil {
+			s.MaxRemovalPercent = d.MaxRemovalPercent
+		}
+		if s.Preflight == nil {
+			s.Preflight = d.Preflight
+		}
+		merged := map[string]string{}
+		for k, v := range d.ParamPatterns {
+			merged[k] = v
+		}
+		for k, v := range s.ParamPatterns {
+			merged[k] = v
+		}
+		s.ParamPatterns = merged
+		for j := range s.ExtraPaths {
+			def(&s.ExtraPaths[j].Type, "PathPrefix")
+		}
+	}
+}
+
+func def[T comparable](p *T, v T) {
+	var zero T
+	if *p == zero {
+		*p = v
+	}
+}
+
+func defPtr[T any](p **T, v T) {
+	if *p == nil {
+		*p = &v
+	}
+}
+
+var (
+	dnsLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	hostname = regexp.MustCompile(`^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+	// The characters Gateway API accepts in Exact and PathPrefix values.
+	pathChars = regexp.MustCompile(`^/(?:[-A-Za-z0-9/._~!$&'()*+,;=:@]|%[0-9a-fA-F]{2})*$`)
+)
+
+func (c *Config) validate() error {
+	var errs []error
+	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	oneOf := func(where, v string, allowed ...string) {
+		for _, a := range allowed {
+			if v == a {
+				return
+			}
+		}
+		bad("%s: %q is not valid, use one of %s", where, v, strings.Join(allowed, ", "))
+	}
+	oneOf("mode", c.Mode, ModeEnforce, ModeObserve)
+	if c.Interval.Std() < time.Second {
+		bad("interval: must be at least 1s")
+	}
+	if len(c.Services) == 0 {
+		bad("services: at least one service is required")
+	}
+	seen := map[string]bool{}
+	for i, s := range c.Services {
+		at := fmt.Sprintf("services[%d]", i)
+		if s.Name != "" {
+			at = "service " + s.Name
+		}
+		if !dnsLabel.MatchString(s.Name) || len(s.Name) > 50 {
+			bad("%s: name must be a lowercase DNS label of at most 50 characters", at)
+		}
+		if seen[s.Name] {
+			bad("%s: duplicate name", at)
+		}
+		seen[s.Name] = true
+		if !dnsLabel.MatchString(s.Namespace) || len(s.Namespace) > 63 {
+			bad("%s: namespace is missing or invalid", at)
+		}
+		if !dnsLabel.MatchString(s.Service) || len(s.Service) > 63 {
+			bad("%s: service is invalid", at)
+		}
+		if s.Port < 1 || s.Port > 65535 {
+			bad("%s: port is missing or invalid", at)
+		}
+		switch {
+		case (s.Spec.Path == "") == (s.Spec.URL == ""):
+			bad("%s: set exactly one of spec.path and spec.url", at)
+		case s.Spec.Path != "" && !strings.HasPrefix(s.Spec.Path, "/"):
+			bad("%s: spec.path must start with /", at)
+		case s.Spec.URL != "":
+			u, err := url.Parse(s.Spec.URL)
+			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				bad("%s: spec.url must be an http or https address", at)
+			}
+		}
+		if len(s.ParentRefs) == 0 {
+			bad("%s: parentRefs is required, here or in defaults", at)
+		}
+		for _, p := range s.ParentRefs {
+			if p.Name == "" {
+				bad("%s: parentRefs need a name", at)
+			}
+		}
+		// A route without hostnames answers on every host of the gateway.
+		if len(s.Hostnames) == 0 {
+			bad("%s: hostnames is required, here or in defaults", at)
+		}
+		for _, h := range s.Hostnames {
+			if !hostname.MatchString(h) {
+				bad("%s: hostname %q is not valid", at, h)
+			}
+		}
+		oneOf(at+": expose", s.Expose, ExposeMarked, ExposeAll)
+		oneOf(at+": removal.policy", s.Removal.Policy, RemovalDelayed, RemovalImmediate, RemovalManual)
+		if p := *s.MaxRemovalPercent; p < 0 || p > 100 {
+			bad("%s: maxRemovalPercent must be between 0 and 100", at)
+		}
+		for name, kind := range s.ParamPatterns {
+			if _, err := path.Match(name, ""); err != nil {
+				bad("%s: paramPatterns %q is not a valid glob", at, name)
+			}
+			oneOf(fmt.Sprintf("%s: paramPatterns %q", at, name), kind, ParamKinds...)
+		}
+		for _, e := range s.Exclude {
+			if err := checkExclude(e); err != nil {
+				bad("%s: exclude %q: %w", at, e, err)
+			}
+		}
+		for _, e := range s.ExtraPaths {
+			oneOf(at+": extraPaths type", e.Type, "Exact", "PathPrefix")
+			if !pathChars.MatchString(e.Value) || strings.Contains(e.Value, "//") {
+				bad("%s: extraPaths value %q is not a valid path", at, e.Value)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func checkExclude(e string) error {
+	if !strings.HasPrefix(e, "/") {
+		return errors.New("must start with /")
+	}
+	segs := strings.Split(e[1:], "/")
+	for i, s := range segs {
+		switch {
+		case s == "**" && i != len(segs)-1:
+			return errors.New("** is allowed only at the end")
+		case s == "*" || s == "**" || (strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")):
+		case strings.ContainsAny(s, "*{}"):
+			return errors.New("* must be a whole path segment")
+		}
+	}
+	return nil
+}

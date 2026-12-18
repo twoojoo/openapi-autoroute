@@ -1,0 +1,10 @@
+{
+  "openapi": "3.0.0",
+  "paths": {
+    "/orders": {"get": {"x-expose": true}, "post": {}},
+    "/orders/{id}": {"get": {"x-expose": true}},
+    "/orders/mine": {"get": {"x-expose": true}},
+    "/orders/export": {"get": {"x-expose": false}},
+    "/internal/health": {"get": {}}
+  }
+}

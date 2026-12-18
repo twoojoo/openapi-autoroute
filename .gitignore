@@ -1,0 +1,4 @@
+/openapi-autoroute
+/dist/
+/.dev/
+*.tgz

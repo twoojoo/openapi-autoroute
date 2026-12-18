@@ -1,0 +1,33 @@
+interval: 30s
+mode: enforce
+
+defaults:
+  parentRefs:
+    - {name: public, namespace: gateways, sectionName: https}
+  hostnames: [api.example.com]
+  expose: marked
+  removal: {policy: delayed, after: 5m}
+  maxRemovalPercent: 50
+  preflight: true
+
+services:
+  - name: orders
+    namespace: shop
+    port: 80
+    spec: {path: /openapi.json}
+    exclude:
+      - /internal/**
+    # The document says only "string": without this, /orders/{orderId} would
+    # need every private name under /orders carved out.
+    paramPatterns: {"*Id": uuid}
+    extraPaths:
+      - {type: PathPrefix, value: /socket.io}
+
+  - name: catalog
+    namespace: shop
+    service: catalog-api
+    port: 8080
+    spec: {path: /v3/api-docs}
+    # Everything is public unless marked x-expose: false
+    expose: all
+    removal: {policy: manual}

@@ -1,0 +1,168 @@
+# openapi-autoroute
+
+**Your services describe their API. Your gateway follows.**
+
+openapi-autoroute reads the OpenAPI documents of your services and keeps
+[Gateway API](https://gateway-api.sigs.k8s.io) `HTTPRoute`s in sync with them. Mark an operation
+with `x-expose: true`, deploy, and it is public. Remove it, and the route goes away.
+
+It is **not a proxy**. Traffic stays on the gateway you already run (Envoy Gateway or any other
+Gateway API implementation that supports regular expressions). If openapi-autoroute stops, every
+route keeps working.
+
+```
+ orders   /openapi.json ─┐
+ catalog  /openapi.json ─┼─▶ openapi-autoroute ─▶ HTTPRoutes ─▶ your gateway ◀─ clients
+ users    /openapi.yaml ─┘        (every 30s)
+```
+
+> Early version (0.x): the configuration may still change. Start with `mode: observe`.
+
+## Why not one prefix per service?
+
+A `/orders` prefix route exposes everything under it, including the endpoint somebody adds next
+month for internal use. Here the public surface is the list of marked operations, by method and
+path. Everything else is a 404 at the gateway.
+
+## Quick start
+
+1. Mark what is public, in the document your service serves:
+
+   ```yaml
+   paths:
+     /orders/{id}:
+       get:
+         x-expose: true
+   ```
+
+   With NestJS: `@ApiExtension('x-expose', true)`. With FastAPI:
+   `@app.get("/orders/{id}", openapi_extra={"x-expose": True})`.
+
+2. Write the configuration:
+
+   ```yaml
+   # values.yaml
+   config:
+     mode: observe            # only logs what it would do
+     defaults:
+       parentRefs: [{name: public, namespace: gateways, sectionName: https}]
+       hostnames: [api.example.com]
+     services:
+       - name: orders
+         namespace: shop
+         port: 80
+         spec: {path: /openapi.json}
+   ```
+
+3. Preview it on your machine. No cluster needed:
+
+   ```console
+   $ openapi-autoroute plan --config config.yaml --spec orders=openapi.json
+   orders (namespace shop): 4 matches in 1 routes, 0 not published
+     GET      /orders       Exact
+     OPTIONS  /orders       Exact
+     GET      /orders/{id}  RegularExpression
+     OPTIONS  /orders/{id}  RegularExpression
+   ```
+
+4. Install it, read the logs, then switch to `mode: enforce`:
+
+   ```sh
+   helm install openapi-autoroute oci://ghcr.io/twoojoo/charts/openapi-autoroute \
+     -n openapi-autoroute --create-namespace -f values.yaml
+   ```
+
+The gateway listener must accept routes from the namespaces of your services (`allowedRoutes`).
+
+## Configuration
+
+Everything under `defaults` can be overridden by a service. The file is read again at every cycle;
+if it is broken the previous version stays in use. Unknown fields are errors.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `interval` | `30s` | Time between cycles |
+| `timeout` | `10s` | Limit for downloading a document |
+| `mode` | `enforce` | `observe` logs the changes and writes nothing |
+| `conflictCheck` | `true` | Warn when someone else's route already sends a whole prefix to the same service. Needs to list all `HTTPRoute`s |
+
+Under `defaults` or in a service:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `parentRefs` | required | Gateways: `name`, `namespace`, `sectionName` |
+| `hostnames` | required | Public host names |
+| `expose` | `marked` | `marked`: only `x-expose: true`. `all`: everything except `x-expose: false` |
+| `removal.policy` | `delayed` | When an operation leaves the document: `delayed`, `immediate` or `manual` |
+| `removal.after` | `5m` | Grace period for `delayed` |
+| `maxRemovalPercent` | `50` | If more than this share would go at once, nothing goes until you confirm. Up to 5 removals are always allowed |
+| `preflight` | `true` | Also route `OPTIONS` on public paths, for CORS |
+| `paramPatterns` | | What path parameters contain, by name: `{"*Id": uuid}`. Values: `uuid`, `integer`, `number`, `date`, `boolean`, `any` |
+
+Only in a service:
+
+| Key | Meaning |
+|---|---|
+| `name`, `namespace`, `port` | Required. `service` sets the Kubernetes Service when it differs from `name` |
+| `spec.path` or `spec.url` | Where the document is: a path on the service, or a full address |
+| `exclude` | Paths never published, whatever the document says: `/internal/**`, `/users/*/secrets` |
+| `extraPaths` | Paths that are not in the document, such as WebSockets: `{type: PathPrefix, value: /socket.io}` |
+
+A full example is in [examples/config.yaml](examples/config.yaml).
+
+## What happens when
+
+| Event | Effect |
+|---|---|
+| New public operation | Routed at the next cycle |
+| Operation gone from the document | Removed according to `removal`. The wait avoids flapping during a rollout, when old and new pods serve different documents |
+| Operation still there but no longer public, or excluded | Removed at once |
+| Document unreachable, broken or empty | Routes stay as they are |
+| Service removed from the configuration | Its routes follow `defaults.removal` |
+| Two services claim the same method, path and host | The first in the file wins, the other is reported |
+| Controller stopped or uninstalled | Routes stay |
+
+To confirm removals held back by `manual` or `maxRemovalPercent`:
+
+```sh
+openapi-autoroute prune --namespace openapi-autoroute --instance openapi-autoroute --service orders
+```
+
+It lists them; add `--yes` to apply.
+
+## Private paths behind a parameter
+
+If `/orders/{id}` is public and `/orders/export` is not, the obvious regex would publish both.
+openapi-autoroute carves the private word out of the parameter, including `Export`, `%65xport` and
+`export.json`. When it cannot do that exactly, it does **not** publish the operation and says why.
+Giving the parameter a format (`format: uuid`) solves most cases.
+
+Read [docs/security.md](docs/security.md) for what this does and does not protect from.
+
+## Limits
+
+- It routes; it does not authenticate. Your services still must.
+- Paths are published as they are in the document: no rewriting, and `servers` is ignored.
+- `HEAD` is routed only if documented.
+- Greedy parameters (`{path*}`) and external `$ref`s are skipped, and reported.
+- A changed document is noticed within one `interval`.
+
+## Metrics
+
+On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operations`,
+`autoroute_pending_removals`, `autoroute_removals_held`, `autoroute_spec_up`,
+`autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`,
+`autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
+`autoroute_last_cycle_timestamp_seconds`.
+
+## Development
+
+```sh
+make test   # vet, unit and property tests
+make fuzz   # a minute of fuzzing
+make e2e    # throwaway k3s in Docker with Envoy Gateway
+```
+
+## License
+
+[Apache-2.0](LICENSE)

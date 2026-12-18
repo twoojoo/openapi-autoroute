@@ -1,0 +1,10 @@
+openapi-autoroute is running in {{ .Values.config.mode | default "enforce" }} mode.
+
+See what it does:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "oa.name" . }}
+
+Confirm removals that are waiting:
+  openapi-autoroute prune --namespace {{ .Release.Namespace }} --instance {{ include "oa.instance" . }} --service NAME
+
+Uninstalling leaves the routes in place. To remove them too:
+  kubectl delete httproute -A -l app.kubernetes.io/managed-by=openapi-autoroute,autoroute.twoojoo.github.io/instance={{ include "oa.instance" . }}
