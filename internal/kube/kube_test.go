@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynfake "k8s.io/client-go/dynamic/fake"
@@ -31,7 +32,7 @@ func cluster(t *testing.T, objs ...runtime.Object) *Cluster {
 	if err := gwv1.Install(s); err != nil {
 		t.Fatal(err)
 	}
-	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(s, map[schema.GroupVersionResource]string{routes: "HTTPRouteList"}, objs...)
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(s, map[schema.GroupVersionResource]string{routes: "HTTPRouteList", filters: "HTTPRouteFilterList"}, objs...)
 	return &Cluster{dyn: dyn, core: fake.NewClientset(), namespace: "ctl", instance: "one", versions: map[string]string{}}
 }
 
@@ -64,6 +65,21 @@ func TestOnlyOwnRoutes(t *testing.T) {
 	}
 	if err := c.Delete(ctx, *httpRoute("shop", "gone", nil)); err != nil {
 		t.Errorf("deleting what is already gone: %v", err)
+	}
+}
+
+func TestFilterOfSomeoneElseIsLeftAlone(t *testing.T) {
+	c := cluster(t)
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "HTTPRouteFilter",
+		"metadata": map[string]any{"name": "autoroute-a-deny", "namespace": "shop"},
+	}}
+	ctx := context.Background()
+	if _, err := c.dyn.Resource(filters).Namespace("shop").Create(ctx, u, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.apply(ctx, filters, u); err == nil || !strings.Contains(err.Error(), "left untouched") {
+		t.Fatal(err)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/conversion"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
@@ -36,6 +37,16 @@ type Cluster interface {
 	DeleteState(ctx context.Context, name string) error
 }
 
+// semantic treats nil and empty alike. Plain times are not among the types the
+// Kubernetes helper knows, and it panics on them.
+var semantic = func() conversion.Equalities {
+	e := equality.Semantic.Copy()
+	if err := e.AddFunc(time.Time.Equal); err != nil {
+		panic(err)
+	}
+	return e
+}()
+
 type Engine struct {
 	Cluster  Cluster
 	Instance string
@@ -54,10 +65,13 @@ type Result struct {
 	Warnings  []string
 	Pending   int
 	Held      bool
-	Routes    []gwv1.HTTPRoute
-	Added     []string
-	Dropped   []string
-	Changed   bool
+	// Settling lists operations whose document became more permissive too
+	// recently to be believed.
+	Settling []string
+	Routes   []gwv1.HTTPRoute
+	Added    []string
+	Dropped  []string
+	Changed  bool
 	// SpecErr means the document could not be used: the routes were kept.
 	SpecErr error
 	// Err means the cluster could not be brought to the desired state.
@@ -183,14 +197,20 @@ func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, p
 			ops[i] = expose.Operation{Operation: o, Public: public}
 		}
 		var rep state.Report
-		next.Ops, rep = state.Merge(prev.Ops, ops, e.Now(), state.Policy{Removal: svc.Removal, MaxPercent: *svc.MaxRemovalPercent})
+		next.Ops, rep = state.Merge(prev.Ops, ops, e.Now(), state.Policy{Removal: svc.Removal, MaxPercent: *svc.MaxRemovalPercent, Settle: svc.Settle.Std()})
 		r.Pending, r.Held = rep.Pending, rep.Held
+	}
+
+	for _, o := range next.Ops {
+		if o.Next != nil {
+			r.Settling = append(r.Settling, o.Method+" "+o.Path)
+		}
 	}
 
 	// Also without a fresh document: the configuration may have changed, and
 	// an exclusion must work while the service is down.
 	eps, skipped := expose.Build(state.Operations(next.Ops), expose.Options{
-		Exclude: svc.Exclude, ParamPatterns: svc.ParamPatterns, Preflight: *svc.Preflight,
+		Exclude: svc.Exclude, ParamPatterns: svc.ParamPatterns, Preflight: *svc.Preflight, Strict: *svc.Strict,
 	})
 	r.Skipped = skipped
 	for _, ep := range append(route.Extra(svc.ExtraPaths), eps...) {
@@ -203,11 +223,12 @@ func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, p
 		r.Endpoints = append(r.Endpoints, ep)
 	}
 	r.Routes = route.Build(svc, e.Instance, r.Endpoints, next.Ops, live)
+	r.Routes = append(r.Routes, route.Deny(svc, e.Instance)...) // last: nothing is denied before it is published
 
 	// The state goes first: if a later step fails, the next cycle still knows
 	// when each operation went missing.
 	if known || f.err == nil {
-		if !known || !equality.Semantic.DeepEqual(prev, next) {
+		if !known || !semantic.DeepEqual(prev, next) {
 			if err := e.Cluster.SaveState(ctx, next); err != nil {
 				r.Err = fmt.Errorf("save state: %w", err)
 				return r
@@ -270,6 +291,7 @@ func (e *Engine) apply(ctx context.Context, want, live []gwv1.HTTPRoute, r *Resu
 		}
 	}
 	var errs []error
+	incomplete := false
 	for _, w := range want {
 		for m := range route.Matches(w) {
 			after[m] = true
@@ -278,18 +300,25 @@ func (e *Engine) apply(ctx context.Context, want, live []gwv1.HTTPRoute, r *Resu
 		l, ok := byName[k]
 		delete(byName, k)
 		if ok && same(w, l) {
-			if why := rejected(l); why != "" {
+			why := rejected(l)
+			if why != "" {
 				r.Rejected = append(r.Rejected, why)
 			}
-			continue
+			// A refused deny route may have lost its filter: write both again.
+			if why == "" || !route.IsDeny(w) {
+				continue
+			}
 		}
 		r.Changed = true
 		if err := e.Cluster.Apply(ctx, w); err != nil {
 			errs = append(errs, fmt.Errorf("apply %s: %w", k, err))
+			// A path may have moved here from a route about to go. Nothing
+			// moves to a deny route: it must not hold back a revocation.
+			incomplete = incomplete || !route.IsDeny(w)
 		}
 	}
 	for _, k := range sortedKeys(byName) {
-		if len(errs) > 0 {
+		if incomplete {
 			break
 		}
 		r.Changed = true
@@ -361,6 +390,11 @@ func widerRoutes(svc config.Service, eps []expose.Endpoint, foreign []gwv1.HTTPR
 			continue
 		}
 		for _, rule := range f.Spec.Rules {
+			for _, p := range svc.DenyPrefixes {
+				if hasPrefix(rule, p) {
+					out = append(out, fmt.Sprintf("route %s/%s has the same prefix as denyPrefixes %s: the older of the two wins", f.Namespace, f.Name, p))
+				}
+			}
 			if !sendsTo(rule, f.Namespace, svc) {
 				continue
 			}
@@ -383,6 +417,16 @@ func widerRoutes(svc config.Service, eps []expose.Endpoint, foreign []gwv1.HTTPR
 		}
 	}
 	return out
+}
+
+func hasPrefix(rule gwv1.HTTPRouteRule, prefix string) bool {
+	for _, m := range rule.Matches {
+		if m.Path != nil && m.Path.Value != nil && (m.Path.Type == nil || *m.Path.Type == gwv1.PathMatchPathPrefix) &&
+			config.SamePrefix(*m.Path.Value, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func under(prefix string, eps []expose.Endpoint) bool {
@@ -416,21 +460,11 @@ func sharesHost(ours []string, theirs []gwv1.Hostname) bool {
 	if len(theirs) == 0 {
 		return true
 	}
-	for _, a := range ours {
-		for _, b := range theirs {
-			if hostMatch(a, string(b)) || hostMatch(string(b), a) {
-				return true
-			}
-		}
+	names := make([]string, len(theirs))
+	for i, h := range theirs {
+		names[i] = string(h)
 	}
-	return false
-}
-
-func hostMatch(pattern, host string) bool {
-	if suffix, ok := strings.CutPrefix(pattern, "*"); ok {
-		return strings.HasSuffix(host, suffix)
-	}
-	return pattern == host
+	return config.HostsOverlap(ours, names)
 }
 
 func sortedKeys[V any](m map[string]V) []string {

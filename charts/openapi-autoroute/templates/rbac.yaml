@@ -2,7 +2,11 @@
 {{- $labels := include "oa.labels" . }}
 {{- $root := . }}
 {{- $namespaces := .Values.rbac.extraNamespaces }}
-{{- range .Values.config.services }}{{ $namespaces = append $namespaces .namespace }}{{ end }}
+{{- $deny := false }}
+{{- range .Values.config.services }}
+{{- $namespaces = append $namespaces .namespace }}
+{{- if .denyPrefixes }}{{ $deny = true }}{{ end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -48,6 +52,11 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes]
     verbs: [get, list, create, patch, delete]
+  {{- if $deny }}
+  - apiGroups: [gateway.envoyproxy.io]
+    resources: [httproutefilters]
+    verbs: [get, create, patch]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

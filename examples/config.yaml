@@ -9,6 +9,8 @@ defaults:
   removal: {policy: delayed, after: 5m}
   maxRemovalPercent: 50
   preflight: true
+  settle: 5m
+  strict: false
 
 services:
   - name: orders
@@ -22,6 +24,8 @@ services:
     paramPatterns: {"*Id": uuid}
     extraPaths:
       - {type: PathPrefix, value: /socket.io}
+    # 404 for the rest, also if a frontend answers on / of the same host
+    denyPrefixes: [/orders, /internal]
 
   - name: catalog
     namespace: shop

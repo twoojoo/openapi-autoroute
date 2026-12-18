@@ -23,6 +23,11 @@ const (
 	// route across updates, and rebuilds the state if that is lost.
 	ContentAnnotation = "autoroute.twoojoo.github.io/content"
 
+	// The Envoy Gateway resource that makes a rule answer by itself: Gateway
+	// API has nothing for it.
+	FilterGroup = "gateway.envoyproxy.io"
+	FilterKind  = "HTTPRouteFilter"
+
 	matchesPerRule  = 64
 	matchesPerRoute = 128
 )
@@ -97,7 +102,7 @@ func Build(svc config.Service, instance string, eps []expose.Endpoint, ops []sta
 	opsOf := map[string][]state.Op{}
 	for _, o := range ops {
 		if o.Public {
-			o.MissingSince = nil
+			o.MissingSince, o.Next = nil, nil
 			opsOf[o.Path] = append(opsOf[o.Path], o)
 		}
 	}
@@ -118,6 +123,37 @@ func Build(svc config.Service, instance string, eps []expose.Endpoint, ops []sta
 }
 
 func Name(service string, n int) string { return fmt.Sprintf("autoroute-%s-%d", service, n) }
+
+// DenyName is the name of the route, and of its filter, for denyPrefixes.
+func DenyName(service string) string { return "autoroute-" + service + "-deny" }
+
+// Deny builds the route that answers 404 under denyPrefixes. Published paths
+// win over it, being exact or regular expression matches, and so do longer
+// prefixes. The filter it refers to is written together with the route.
+func Deny(svc config.Service, instance string) []gwv1.HTTPRoute {
+	if len(svc.DenyPrefixes) == 0 {
+		return nil
+	}
+	var matches []gwv1.HTTPRouteMatch
+	for _, p := range svc.DenyPrefixes {
+		matches = append(matches, toMatch(expose.Endpoint{Type: expose.Prefix, Value: p}))
+	}
+	r := build(svc, instance, 0, matches, content{})
+	r.Name = DenyName(svc.Name)
+	for i := range r.Spec.Rules {
+		r.Spec.Rules[i].BackendRefs = nil
+		r.Spec.Rules[i].Filters = []gwv1.HTTPRouteFilter{{
+			Type: gwv1.HTTPRouteFilterExtensionRef,
+			ExtensionRef: &gwv1.LocalObjectReference{
+				Group: FilterGroup, Kind: FilterKind, Name: gwv1.ObjectName(r.Name),
+			},
+		}}
+	}
+	return []gwv1.HTTPRoute{r}
+}
+
+// IsDeny tells whether a route was built by Deny.
+func IsDeny(r gwv1.HTTPRoute) bool { return r.Name == DenyName(r.Labels[ServiceLabel]) }
 
 func build(svc config.Service, instance string, n int, matches []gwv1.HTTPRouteMatch, c content) gwv1.HTTPRoute {
 	raw, _ := json.Marshal(c)
@@ -192,6 +228,9 @@ func Matches(r gwv1.HTTPRoute) map[string]bool {
 	for _, rule := range r.Spec.Rules {
 		for _, m := range rule.Matches {
 			method, value := "*", "/"
+			if IsDeny(r) {
+				method = "404"
+			}
 			if m.Method != nil {
 				method = string(*m.Method)
 			}

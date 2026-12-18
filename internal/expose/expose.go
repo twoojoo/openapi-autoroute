@@ -43,6 +43,7 @@ type Options struct {
 	Exclude       []string
 	ParamPatterns map[string]string
 	Preflight     bool
+	Strict        bool
 }
 
 // Excluded tells whether an exclude pattern covers the path template.
@@ -69,6 +70,15 @@ func covers(pattern, segs []string) bool {
 		}
 	}
 	return len(pattern) == len(segs)
+}
+
+func unknown(segs []segment) string {
+	for _, s := range segs {
+		if s.unknown != "" {
+			return s.unknown
+		}
+	}
+	return ""
 }
 
 func isWild(p string) bool { return p == "*" || strings.HasPrefix(p, "{") }
@@ -104,6 +114,9 @@ func Build(ops []Operation, opt Options) ([]Endpoint, []Skipped) {
 			blockers = append(blockers, unparsed(o))
 		case private:
 			blockers = append(blockers, blocker{name: o.Method + " " + o.Path, method: o.Method, segs: segs})
+		case opt.Strict && unknown(segs) != "":
+			skipped = append(skipped, Skipped{o.Method, o.Path, fmt.Sprintf(
+				"strict: parameter %q has no format, give it one in the document or with paramPatterns", unknown(segs))})
 		default:
 			public = append(public, parsed{o, segs})
 		}

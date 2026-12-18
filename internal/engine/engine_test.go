@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"reflect"
 	"sort"
 	"strings"
@@ -440,4 +441,131 @@ func TestFailedApplyDeletesNothing(t *testing.T) {
 	if _, moved := w.f.routes["new/autoroute-a-0"]; !moved || len(w.f.routes) != 1 {
 		t.Fatalf("routes: %v", sortedKeys(w.f.routes))
 	}
+}
+
+// TestRolloutDoesNotFlap alternates the documents of old and new pods, as a
+// load balancer does, and checks that each path changes at most once.
+func TestRolloutDoesNotFlap(t *testing.T) {
+	old := doc("GET /revoked", "-GET /opened", "GET /same")
+	fresh := doc("-GET /revoked", "GET /opened", "GET /same", "GET /new")
+	for seed := range 200 {
+		rnd := rand.New(rand.NewSource(int64(seed)))
+		w := newWorld(t, svc("a"))
+		w.docs["a"] = old
+		w.cycle()
+		w.want("GET /revoked, GET /same")
+		w.docs["a"] = fresh
+		w.cycle()
+		w.want("GET /new, GET /same")
+		for range 8 { // four minutes of both
+			w.now = w.now.Add(30 * time.Second)
+			w.docs["a"] = []string{old, fresh}[rnd.Intn(2)]
+			w.cycle()
+			w.want("GET /new, GET /same")
+		}
+		w.docs["a"] = old // one last old pod, then only new ones
+		w.cycle()
+		w.docs["a"] = fresh
+		for range 10 {
+			w.now = w.now.Add(30 * time.Second)
+			if r := w.cycle()["a"]; len(r.Settling) != 1 {
+				t.Fatalf("settling %v", r.Settling)
+			}
+			w.want("GET /new, GET /same")
+		}
+		w.now = w.now.Add(30 * time.Second)
+		w.cycle()
+		w.want("GET /new, GET /opened, GET /same")
+		if r := w.cycle()["a"]; r.Changed || len(r.Settling) != 0 {
+			t.Fatalf("not at rest: %+v", r)
+		}
+	}
+}
+
+func TestSettleNeedsSeveralReads(t *testing.T) {
+	w := newWorld(t, svc("a"))
+	w.docs["a"] = doc("-GET /x", "GET /y")
+	w.cycle()
+	w.docs["a"] = doc("GET /x", "GET /y")
+	w.cycle()
+	w.now = w.now.Add(time.Hour) // the controller was down
+	w.cycle()
+	w.want("GET /y")
+	w.cycle()
+	w.want("GET /x, GET /y")
+}
+
+func TestConfigurationChangesDoNotWait(t *testing.T) {
+	w := newWorld(t, svc("a"))
+	w.docs["a"] = `{"openapi":"3.0.0","paths":{"/x":{"get":{}}}}`
+	w.cycle()
+	w.want("")
+	w.config(svc("a", "expose: all"))
+	w.cycle()
+	w.want("GET /x")
+	w.config(svc("a"))
+	w.cycle()
+	w.want("")
+}
+
+func TestParameterFormats(t *testing.T) {
+	with := func(format string) string {
+		return `{"openapi":"3.0.0","paths":{"/x/{id}":{"get":{"x-expose":true,"parameters":[{"name":"id","in":"path","schema":{"type":"` + format + `"}}]}}}}`
+	}
+	w := newWorld(t, svc("a"))
+	w.docs["a"] = with("string")
+	w.cycle()
+	w.want("GET ^/x/[^/]+$")
+	w.docs["a"] = with("integer") // narrower: at once
+	w.cycle()
+	w.want("GET ^/x/-?[0-9]+$")
+	w.docs["a"] = with("string") // wider: later
+	for range 10 {
+		w.cycle()
+		w.want("GET ^/x/-?[0-9]+$")
+		w.now = w.now.Add(30 * time.Second)
+	}
+	w.cycle()
+	w.want("GET ^/x/[^/]+$")
+}
+
+func TestDenyPrefixes(t *testing.T) {
+	deny := svc("a", "denyPrefixes: [/api]")
+	w := newWorld(t, deny)
+	w.docs["a"] = doc("GET /api/x")
+	w.cycle()
+	w.want("404 /api, GET /api/x")
+	if r := w.cycle()["a"]; r.Changed {
+		t.Fatal("a second cycle must not write anything")
+	}
+	r := w.f.routes["shop/autoroute-a-deny"]
+	if len(r.Spec.Rules[0].BackendRefs) != 0 || r.Spec.Rules[0].Filters[0].ExtensionRef.Name != "autoroute-a-deny" {
+		t.Fatalf("%+v", r.Spec)
+	}
+
+	// Refused, for example without its filter: written again.
+	r.Status.Parents = []gwv1.RouteParentStatus{{Conditions: []metav1.Condition{{Type: "ResolvedRefs", Status: "False"}}}}
+	w.f.routes["shop/autoroute-a-deny"] = r
+	if res := w.cycle()["a"]; !res.Changed || len(res.Rejected) != 1 {
+		t.Fatalf("%+v", res)
+	}
+
+	prefix := "/api/"
+	w.f.foreign = []gwv1.HTTPRoute{{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "x"}, Spec: gwv1.HTTPRouteSpec{
+		Rules: []gwv1.HTTPRouteRule{{Matches: []gwv1.HTTPRouteMatch{{Path: &gwv1.HTTPPathMatch{Value: &prefix}}}}}}}}
+	if res := w.cycle()["a"]; len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "older of the two") {
+		t.Fatalf("%v", res.Warnings)
+	}
+
+	w.config(svc("a"))
+	w.cycle()
+	w.want("GET /api/x")
+	w.config(deny)
+	w.cycle()
+	w.config(svc("b"))
+	w.docs["b"] = doc("GET /b")
+	w.cycle()
+	w.now = w.now.Add(time.Hour)
+	w.cycle()
+	w.want("GET /b")
 }

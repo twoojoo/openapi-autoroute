@@ -3,6 +3,7 @@
 package state
 
 import (
+	"reflect"
 	"sort"
 	"time"
 
@@ -15,14 +16,32 @@ import (
 // a percentage would block ordinary changes.
 const guardFloor = 5
 
+// settleReads is the least number of documents in a row that must agree on a
+// more permissive version, however long the interval between them.
+const settleReads = 3
+
 // Op is a known operation. Private ones are kept too: during a rollout old
 // pods may still serve a private path that the new document no longer lists.
 type Op struct {
-	Path         string                `json:"path"`
-	Method       string                `json:"method"`
-	Params       map[string]spec.Param `json:"params,omitempty"`
-	Public       bool                  `json:"public,omitempty"`
-	MissingSince *time.Time            `json:"missingSince,omitempty"`
+	Path   string                `json:"path"`
+	Method string                `json:"method"`
+	Params map[string]spec.Param `json:"params,omitempty"`
+	Public bool                  `json:"public,omitempty"`
+	// Mark is the x-expose of the document, nil when absent. It tells a change
+	// of the document from one of the configuration.
+	Mark         *bool      `json:"mark,omitempty"`
+	MissingSince *time.Time `json:"missingSince,omitempty"`
+	// Next is what the document says now, while it is not believed yet.
+	Next *Change `json:"next,omitempty"`
+}
+
+// Change is a more permissive version of an operation.
+type Change struct {
+	Public bool                  `json:"public,omitempty"`
+	Mark   *bool                 `json:"mark,omitempty"`
+	Params map[string]spec.Param `json:"params,omitempty"`
+	Since  time.Time             `json:"since"`
+	Reads  int                   `json:"reads"`
 }
 
 type Service struct {
@@ -41,6 +60,7 @@ type Service struct {
 type Policy struct {
 	Removal    config.Removal
 	MaxPercent int
+	Settle     time.Duration
 }
 
 type Report struct {
@@ -55,13 +75,21 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 	type key struct{ path, method string }
 	next := make([]Op, 0, len(doc))
 	current := map[key]bool{}
+	before := map[key]Op{}
+	for _, o := range prev {
+		before[key{o.Path, o.Method}] = o
+	}
 	for _, o := range doc {
 		k := key{o.Path, o.Method}
 		if current[k] {
 			continue
 		}
 		current[k] = true
-		next = append(next, Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public})
+		fresh := Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose}
+		if old, ok := before[k]; ok {
+			fresh = settle(old, fresh, now, p.Settle)
+		}
+		next = append(next, fresh)
 	}
 
 	var kept, expired []Op
@@ -77,6 +105,7 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 			t := now.UTC().Truncate(time.Second)
 			o.MissingSince = &t
 		}
+		o.Next = nil
 		if due(*o.MissingSince, now, p.Removal) {
 			expired = append(expired, o)
 			if o.Public {
@@ -99,6 +128,46 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 	next = append(next, kept...)
 	Sort(next)
 	return next, r
+}
+
+// settle combines a known operation with its version in a fresh document.
+// During a rollout old and new pods answer in turn. Whatever restricts access
+// applies at once; whatever widens it waits until the document has said the
+// same for long enough. So a revocation cannot be undone by an old pod.
+func settle(old, fresh Op, now time.Time, wait time.Duration) Op {
+	out, holding := fresh, false
+	if fresh.Public && !old.Public && !reflect.DeepEqual(old.Mark, fresh.Mark) {
+		out.Public, out.Mark, holding = false, old.Mark, true
+	}
+	out.Params = map[string]spec.Param{}
+	for _, params := range []map[string]spec.Param{old.Params, fresh.Params} {
+		for name := range params {
+			was, is := old.Params[name], fresh.Params[name]
+			// A format narrows what a public operation lets through, and
+			// widens what a private one leaves to others.
+			tighter := was.Kind == ""
+			if !out.Public {
+				tighter = is.Kind == ""
+			}
+			if !reflect.DeepEqual(was, is) && !tighter {
+				is, holding = was, true
+			}
+			out.Params[name] = is
+		}
+	}
+	out.Params = clean(out.Params)
+	if !holding {
+		return out
+	}
+	c := Change{Public: fresh.Public, Mark: fresh.Mark, Params: fresh.Params, Since: now.UTC().Truncate(time.Second), Reads: 1}
+	if n := old.Next; n != nil && n.Public == c.Public && reflect.DeepEqual(n.Mark, c.Mark) && reflect.DeepEqual(n.Params, c.Params) {
+		c.Since, c.Reads = n.Since, min(n.Reads+1, settleReads)
+	}
+	if c.Reads >= settleReads && now.Sub(c.Since) >= wait {
+		return fresh
+	}
+	out.Next = &c
+	return out
 }
 
 // Due tells whether a service removed from the configuration can go.

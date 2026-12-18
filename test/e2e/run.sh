@@ -95,6 +95,18 @@ expect 200 /ws/anything
 expect 200 /products/shoes
 expect 404 /products/shoes GET other.example.com
 
+step "everything else on a host with a frontend"
+expect 200 /any/page GET app.example.com
+expect 200 /orders/7 GET app.example.com
+expect 404 /orders/export GET app.example.com
+expect 404 /orders/7/unknown GET app.example.com
+expect 404 /orders/7 DELETE app.example.com
+expect 404 /internal/health GET app.example.com
+expect 200 /orders-of-the-day GET app.example.com
+kubectl -n shop delete httproutefilter autoroute-orders-deny >/dev/null
+end=$((SECONDS+20)); until kubectl -n shop get httproutefilter autoroute-orders-deny >/dev/null 2>&1 || [ $SECONDS -ge $end ]; do sleep 0.5; done
+sleep 2; expect 404 /orders/export GET app.example.com
+
 step "nothing to do means no writes"
 v() { kubectl get httproute -A -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.resourceVersion} {end}' -l app.kubernetes.io/managed-by=openapi-autoroute; }
 a=$(v); sleep 7; b=$(v)
@@ -113,6 +125,19 @@ within 8 200 /returns/7
 within 5 404 /orders               # still documented, now private: at once
 expect 200 /orders/7               # gone from the document: kept for 15s
 within 30 404 /orders/7
+
+step "rollout: old and new documents in turn"
+sed 's#"/orders": {"get": {"x-expose": false}#"/orders": {"get": {"x-expose": true}#' "$DEV/v3.json" > "$DEV/v4.json"
+leaked=0
+for _ in 1 2 3 4 5; do
+  for v in v4 v3; do publish < "$DEV/$v.json"; for _ in 1 2 3 4 5; do sleep 0.6; [ "$(code /orders)" = 404 ] || leaked=1; done; done
+done
+[ $leaked = 0 ] && ok "a revoked path never came back" || bad "a revoked path came back"
+publish < "$DEV/v4.json"; sleep 6
+expect 404 /orders
+within 20 200 /orders
+publish < "$DEV/v3.json"
+within 5 404 /orders
 
 step "broken document, service down, controller down"
 echo '<html>oops</html>' | publish; sleep 4

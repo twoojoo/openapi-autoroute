@@ -17,6 +17,7 @@ type segment struct {
 	param   bool       // the whole segment is one parameter
 	mixed   string     // regex of a segment mixing text and parameters
 	kind    spec.Param // what the parameter can contain
+	unknown string     // name of a parameter nobody gave a format to
 }
 
 func (s segment) isLiteral() bool { return !s.param && s.mixed == "" }
@@ -64,15 +65,19 @@ func parse(op spec.Operation, patterns map[string]string) ([]segment, error) {
 			out = append(out, segment{literal: raw})
 			continue
 		}
-		kinds := make([]spec.Param, len(names))
+		kinds, unknown := make([]spec.Param, len(names)), ""
 		for i, n := range names {
 			if n[1] == "" || strings.ContainsAny(n[1], "*+") {
 				return nil, fmt.Errorf("parameter %q is not supported", n[0])
 			}
-			kinds[i] = kindFor(n[1], op.Params[n[1]], patterns)
+			var deliberate bool
+			kinds[i], deliberate = kindFor(n[1], op.Params[n[1]], patterns)
+			if kinds[i].Kind == "" && !deliberate {
+				unknown = n[1]
+			}
 		}
 		if raw == names[0][0] {
-			out = append(out, segment{param: true, kind: kinds[0]})
+			out = append(out, segment{param: true, kind: kinds[0], unknown: unknown})
 			continue
 		}
 		var re strings.Builder
@@ -83,7 +88,7 @@ func parse(op spec.Operation, patterns map[string]string) ([]segment, error) {
 			last = loc[1]
 		}
 		re.WriteString(regexp.QuoteMeta(raw[last:]))
-		out = append(out, segment{mixed: re.String()})
+		out = append(out, segment{mixed: re.String(), unknown: unknown})
 	}
 	// "//" and dot segments are normalised by gateways and never match.
 	for i, s := range out {
@@ -95,8 +100,9 @@ func parse(op spec.Operation, patterns map[string]string) ([]segment, error) {
 }
 
 // kindFor applies the most specific matching pattern: longest first, then
-// alphabetical, so the result never depends on map order.
-func kindFor(name string, declared spec.Param, patterns map[string]string) spec.Param {
+// alphabetical, so the result never depends on map order. deliberate is true
+// when the configuration decided.
+func kindFor(name string, declared spec.Param, patterns map[string]string) (kind spec.Param, deliberate bool) {
 	globs := make([]string, 0, len(patterns))
 	for g := range patterns {
 		globs = append(globs, g)
@@ -110,12 +116,12 @@ func kindFor(name string, declared spec.Param, patterns map[string]string) spec.
 	for _, g := range globs {
 		if ok, _ := path.Match(g, name); ok {
 			if patterns[g] == "any" {
-				return spec.Param{}
+				return spec.Param{}, true
 			}
-			return spec.Param{Kind: patterns[g]}
+			return spec.Param{Kind: patterns[g]}, true
 		}
 	}
-	return declared
+	return declared, false
 }
 
 // couldMatch tells whether a service that ignores case could read literal as a

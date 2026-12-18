@@ -170,6 +170,7 @@ func (l *loop) report(r engine.Result) {
 		held = "too many operations disappeared at once: check the document, then run prune to confirm"
 	}
 	l.once(r.Service, "held", "removals suspended", held)
+	l.once(r.Service, "settling", "the document became more permissive, waiting for it to settle", strings.Join(r.Settling, "; "))
 	var skipped []string
 	for _, s := range r.Skipped {
 		skipped = append(skipped, strings.TrimSpace(s.Method+" "+s.Template)+": "+s.Reason)

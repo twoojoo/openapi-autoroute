@@ -51,6 +51,11 @@ type Settings struct {
 	MaxRemovalPercent *int              `yaml:"maxRemovalPercent"`
 	Preflight         *bool             `yaml:"preflight"`
 	ParamPatterns     map[string]string `yaml:"paramPatterns"`
+	// Settle is how long the document must keep showing a more permissive
+	// version of an operation it already had, before it is believed.
+	Settle Duration `yaml:"settle"`
+	// Strict leaves out operations with a parameter of unknown format.
+	Strict *bool `yaml:"strict"`
 }
 
 type Service struct {
@@ -62,7 +67,9 @@ type Service struct {
 	Spec       SpecSource  `yaml:"spec"`
 	Exclude    []string    `yaml:"exclude"`
 	ExtraPaths []ExtraPath `yaml:"extraPaths"`
-	Settings   `yaml:",inline"`
+	// DenyPrefixes answer 404 for whatever is not published under them.
+	DenyPrefixes []string `yaml:"denyPrefixes"`
+	Settings     `yaml:",inline"`
 }
 
 // SpecSource says where the OpenAPI document is: exactly one field is set.
@@ -151,6 +158,8 @@ func (c *Config) setDefaults() {
 	def(&d.Removal.After, Duration(5*time.Minute))
 	defPtr(&d.MaxRemovalPercent, 50)
 	defPtr(&d.Preflight, true)
+	def(&d.Settle, Duration(5*time.Minute))
+	defPtr(&d.Strict, false)
 	for i := range c.Services {
 		s := &c.Services[i]
 		def(&s.Service, s.Name)
@@ -168,6 +177,10 @@ func (c *Config) setDefaults() {
 		}
 		if s.Preflight == nil {
 			s.Preflight = d.Preflight
+		}
+		def(&s.Settle, d.Settle)
+		if s.Strict == nil {
+			s.Strict = d.Strict
 		}
 		merged := map[string]string{}
 		for k, v := range d.ParamPatterns {
@@ -294,8 +307,48 @@ func (c *Config) validate() error {
 				bad("%s: extraPaths value %q is not a valid path", at, e.Value)
 			}
 		}
+		if len(s.DenyPrefixes) > 16 {
+			bad("%s: at most 16 denyPrefixes are allowed", at)
+		}
+		for _, p := range s.DenyPrefixes {
+			if !pathChars.MatchString(p) || strings.Contains(p, "//") {
+				bad("%s: denyPrefixes %q is not a valid path", at, p)
+			}
+			// Same prefix, same length: the gateway would have to pick one.
+			for _, o := range c.Services {
+				for _, e := range o.ExtraPaths {
+					if e.Type == "PathPrefix" && SamePrefix(e.Value, p) && HostsOverlap(s.Hostnames, o.Hostnames) {
+						bad("%s: denyPrefixes %q is also in the extraPaths of service %s", at, p, o.Name)
+					}
+				}
+			}
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// SamePrefix ignores a trailing slash, as Gateway API does.
+func SamePrefix(a, b string) bool {
+	return strings.TrimSuffix(a, "/") == strings.TrimSuffix(b, "/")
+}
+
+// HostsOverlap tells whether a request could match both lists.
+func HostsOverlap(a, b []string) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if hostMatch(x, y) || hostMatch(y, x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hostMatch(pattern, host string) bool {
+	if suffix, ok := strings.CutPrefix(pattern, "*"); ok {
+		return strings.HasSuffix(host, suffix)
+	}
+	return pattern == host
 }
 
 func checkExclude(e string) error {

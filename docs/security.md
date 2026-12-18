@@ -32,13 +32,22 @@ is **not published**, and the reason is logged.
 A private operation that leaves the document keeps being excluded for the removal grace period:
 during a rollout the old pods still serve it.
 
+While old and new pods answer in turn, whatever restricts access applies at the first document that
+says so. Whatever widens it waits for `settle`, and starts again if an old document shows up. Set it
+longer than your slowest rollout. Two cases do not wait: operations never seen before, and changes of
+the configuration.
+
 ## What it cannot know
 
 - **Endpoints missing from the document.** If `/orders/debug` exists but is not documented, a public
-  `/orders/{id}` reaches it. List it in `exclude`, or give the parameter a format.
+  `/orders/{id}` reaches it. List it in `exclude`, or give the parameter a format:
+  `strict: true` requires one for every published parameter.
 - **`extraPaths`** are published as written, without any of the checks above.
 - **Routes managed by others.** A prefix route to the same service makes the filter pointless. The
   controller warns about those it finds, if `conflictCheck` is on.
+- **Other routes on the same host.** A path that is not published falls through to them, for example
+  to a frontend on `/`. `denyPrefixes` closes it with a 404. It compares the case exactly: `/API/x`
+  is not under `/api`, and reaches the frontend, not your service.
 - **Other ways in**, such as a `LoadBalancer` service or another ingress.
 
 ## Expected from the gateway
@@ -55,7 +64,8 @@ The end-to-end test covers both on Envoy Gateway. Check them on any other gatewa
 ## The controller itself
 
 - It only writes `HTTPRoute`s carrying its own labels, in the namespaces of the configured services,
-  and `ConfigMap`s and a `Lease` in its own namespace.
+  an Envoy Gateway `HTTPRouteFilter` next to each `denyPrefixes` route, and `ConfigMap`s and a `Lease`
+  in its own namespace.
 - The role lets it read the other `ConfigMap`s of its namespace: give it a namespace of its own.
 - Documents are limited to 20 MiB. Redirects to other hosts and external `$ref`s are refused.
 - Documents are downloaded without credentials. If yours must not be public, serve it only inside

@@ -22,6 +22,7 @@ type Server struct {
 	endpoints *prometheus.GaugeVec
 	skipped   *prometheus.GaugeVec
 	pending   *prometheus.GaugeVec
+	settling  *prometheus.GaugeVec
 	held      *prometheus.GaugeVec
 	specOK    *prometheus.GaugeVec
 	specTime  *prometheus.GaugeVec
@@ -46,6 +47,7 @@ func New() *Server {
 	}
 	s.endpoints = gauge("endpoints", "Matches published for the service.")
 	s.skipped = gauge("skipped_operations", "Public operations that could not be published safely.")
+	s.settling = gauge("settling_changes", "Operations whose document became more permissive, not applied yet.")
 	s.pending = gauge("pending_removals", "Operations missing from the document and still routed.")
 	s.held = gauge("removals_held", "1 when too many operations disappeared at once and removal is suspended.")
 	s.specOK = gauge("spec_up", "1 when the last download of the document was usable.")
@@ -65,13 +67,14 @@ func (s *Server) Leading()         { s.leader.Store(true) }
 
 // Observe records a finished cycle. interval tells when the next is due.
 func (s *Server) Observe(rs []engine.Result, interval time.Duration) {
-	for _, g := range []*prometheus.GaugeVec{s.endpoints, s.skipped, s.pending, s.held, s.specOK, s.rejected} {
+	for _, g := range []*prometheus.GaugeVec{s.endpoints, s.skipped, s.pending, s.settling, s.held, s.specOK, s.rejected} {
 		g.Reset()
 	}
 	for _, r := range rs {
 		s.endpoints.WithLabelValues(r.Service).Set(float64(len(r.Endpoints)))
 		s.skipped.WithLabelValues(r.Service).Set(float64(len(r.Skipped)))
 		s.pending.WithLabelValues(r.Service).Set(float64(r.Pending))
+		s.settling.WithLabelValues(r.Service).Set(float64(len(r.Settling)))
 		s.held.WithLabelValues(r.Service).Set(b2f(r.Held))
 		s.rejected.WithLabelValues(r.Service).Set(float64(len(r.Rejected)))
 		if !r.Removed {

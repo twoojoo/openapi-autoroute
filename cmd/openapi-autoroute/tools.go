@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
 	"github.com/twoojoo/openapi-autoroute/internal/engine"
+	"github.com/twoojoo/openapi-autoroute/internal/route"
 	"github.com/twoojoo/openapi-autoroute/internal/spec"
 	"github.com/twoojoo/openapi-autoroute/internal/state"
 )
@@ -147,6 +150,14 @@ func printTable(out io.Writer, rs []engine.Result, live bool) {
 			}
 			fmt.Fprintf(w, "  %s\t%s\t%s\n", m, strings.TrimPrefix(e.Template, "extra:"), e.Type)
 		}
+		for _, rt := range r.Routes {
+			if route.IsDeny(rt) {
+				for _, m := range slices.Sorted(maps.Keys(route.Matches(rt))) {
+					method, path, _ := strings.Cut(m, " ")
+					fmt.Fprintf(w, "  %s\t%s\t%s\n", method, path, "everything else")
+				}
+			}
+		}
 		for _, s := range r.Skipped {
 			fmt.Fprintf(w, "  SKIPPED\t%s\t%s\n", strings.TrimSpace(s.Method+" "+s.Template), s.Reason)
 		}
@@ -161,6 +172,9 @@ func printTable(out io.Writer, rs []engine.Result, live bool) {
 			fmt.Fprintf(out, "  ! %d operations disappeared at once: removal suspended until prune\n", r.Pending)
 		} else if r.Pending > 0 && !r.Removed {
 			fmt.Fprintf(out, "  ! %d operations missing from the document, waiting for removal\n", r.Pending)
+		}
+		for _, o := range r.Settling {
+			fmt.Fprintf(out, "  ! %s: the document became more permissive, waiting for it to settle\n", o)
 		}
 		if live {
 			for _, m := range r.Added {

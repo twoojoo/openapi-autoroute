@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -31,7 +32,10 @@ import (
 
 const stateKey = "state.json"
 
-var routes = gwv1.SchemeGroupVersion.WithResource("httproutes")
+var (
+	routes  = gwv1.SchemeGroupVersion.WithResource("httproutes")
+	filters = schema.GroupVersionResource{Group: route.FilterGroup, Version: "v1alpha1", Resource: "httproutefilters"}
+)
 
 type Cluster struct {
 	dyn       dynamic.Interface
@@ -105,15 +109,6 @@ func (c *Cluster) list(ctx context.Context, ns, selector string) ([]gwv1.HTTPRou
 }
 
 func (c *Cluster) Apply(ctx context.Context, r gwv1.HTTPRoute) error {
-	cli := c.dyn.Resource(routes).Namespace(r.Namespace)
-	cur, err := cli.Get(ctx, r.Name, metav1.GetOptions{})
-	switch {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return err
-	case !c.owned().AsSelector().Matches(labels.Set(cur.GetLabels())):
-		return fmt.Errorf("a route with this name exists and is not managed by this instance: left untouched")
-	}
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&r)
 	if err != nil {
 		return err
@@ -121,8 +116,47 @@ func (c *Cluster) Apply(ctx context.Context, r gwv1.HTTPRoute) error {
 	delete(obj, "status")
 	u := &unstructured.Unstructured{Object: obj}
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
-	_, err = cli.Apply(ctx, r.Name, u, metav1.ApplyOptions{FieldManager: route.ManagedBy, Force: true})
-	return err
+	written, err := c.apply(ctx, routes, u)
+	if err != nil || !route.IsDeny(r) {
+		return err
+	}
+	// Owned by the route, so that Kubernetes deletes the two together. Until
+	// it exists the rule answers with an error: still closed.
+	_, err = c.apply(ctx, filters, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": filters.GroupVersion().String(), "kind": route.FilterKind,
+		"metadata": map[string]any{
+			"name": r.Name, "namespace": r.Namespace, "labels": toAny(r.Labels),
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": r.APIVersion, "kind": r.Kind, "name": r.Name, "uid": string(written.GetUID()),
+			}},
+		},
+		"spec": map[string]any{"directResponse": map[string]any{"statusCode": int64(404)}},
+	}})
+	if err != nil {
+		return fmt.Errorf("denyPrefixes needs the HTTPRouteFilter of Envoy Gateway: %w", err)
+	}
+	return nil
+}
+
+func (c *Cluster) apply(ctx context.Context, gvr schema.GroupVersionResource, u *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	cli := c.dyn.Resource(gvr).Namespace(u.GetNamespace())
+	cur, err := cli.Get(ctx, u.GetName(), metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return nil, err
+	case !c.owned().AsSelector().Matches(labels.Set(cur.GetLabels())):
+		return nil, fmt.Errorf("a %s with this name exists and is not managed by this instance: left untouched", u.GetKind())
+	}
+	return cli.Apply(ctx, u.GetName(), u, metav1.ApplyOptions{FieldManager: route.ManagedBy, Force: true})
+}
+
+func toAny(in map[string]string) map[string]any {
+	out := map[string]any{}
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func (c *Cluster) Delete(ctx context.Context, r gwv1.HTTPRoute) error {

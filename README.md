@@ -96,6 +96,8 @@ Under `defaults` or in a service:
 | `removal.policy` | `delayed` | When an operation leaves the document: `delayed`, `immediate` or `manual` |
 | `removal.after` | `5m` | Grace period for `delayed` |
 | `maxRemovalPercent` | `50` | If more than this share would go at once, nothing goes until you confirm. Up to 5 removals are always allowed |
+| `settle` | `5m` | How long the document must keep showing a more permissive version of an operation it already had (private to public, or a parameter that lost its format) before it is believed. At least 3 reads in a row |
+| `strict` | `false` | Do not publish operations with a parameter of unknown format. Recommended: such a parameter may also match paths missing from the document. `any` in `paramPatterns` is an answer too |
 | `preflight` | `true` | Also route `OPTIONS` on public paths, for CORS |
 | `paramPatterns` | | What path parameters contain, by name: `{"*Id": uuid}`. Values: `uuid`, `integer`, `number`, `date`, `boolean`, `any` |
 
@@ -106,6 +108,7 @@ Only in a service:
 | `name`, `namespace`, `port` | Required. `service` sets the Kubernetes Service when it differs from `name` |
 | `spec.path` or `spec.url` | Where the document is: a path on the service, or a full address |
 | `exclude` | Paths never published, whatever the document says: `/internal/**`, `/users/*/secrets` |
+| `denyPrefixes` | Answer 404 for everything under these prefixes that is not published, such as `[/api]`. Needed when another route catches the rest of the host, typically a frontend on `/`. Envoy Gateway only |
 | `extraPaths` | Paths that are not in the document, such as WebSockets: `{type: PathPrefix, value: /socket.io}` |
 
 A full example is in [examples/config.yaml](examples/config.yaml).
@@ -116,6 +119,7 @@ A full example is in [examples/config.yaml](examples/config.yaml).
 |---|---|
 | New public operation | Routed at the next cycle |
 | Operation gone from the document | Removed according to `removal`. The wait avoids flapping during a rollout, when old and new pods serve different documents |
+| Private operation becomes public | Routed after `settle`, so that an old pod cannot undo a revocation during a rollout |
 | Operation still there but no longer public, or excluded | Removed at once |
 | Document unreachable, broken or empty | Routes stay as they are |
 | Service removed from the configuration | Its routes follow `defaults.removal` |
@@ -139,6 +143,14 @@ Giving the parameter a format (`format: uuid`) solves most cases.
 
 Read [docs/security.md](docs/security.md) for what this does and does not protect from.
 
+## Replacing a prefix route
+
+1. Install in `observe`, compare the log with the paths in use, then `enforce`. The old prefix route
+   still serves whatever is missing, so nothing changes for clients.
+2. Remove the prefix route.
+3. Only then add `denyPrefixes`, if something else answers on the same host. With both in place the
+   older of two equal prefixes wins, which the controller reports.
+
 ## Limits
 
 - It routes; it does not authenticate. Your services still must.
@@ -150,7 +162,7 @@ Read [docs/security.md](docs/security.md) for what this does and does not protec
 ## Metrics
 
 On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operations`,
-`autoroute_pending_removals`, `autoroute_removals_held`, `autoroute_spec_up`,
+`autoroute_pending_removals`, `autoroute_settling_changes`, `autoroute_removals_held`, `autoroute_spec_up`,
 `autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`,
 `autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
 `autoroute_last_cycle_timestamp_seconds`.

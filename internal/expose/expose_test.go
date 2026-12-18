@@ -168,6 +168,15 @@ func TestBuild(t *testing.T) {
 			no:   []string{"GET /v1x0/1"},
 		},
 		{
+			name: "strict wants a format for every parameter",
+			ops: []Operation{op(true, "GET", "/a"), op(true, "GET", "/b/{id}", "id=uuid"), op(true, "GET", "/c/{name}"),
+				op(true, "GET", "/d/{x}.csv"), op(true, "GET", "/e/{slug}"), op(false, "GET", "/f/{x}")},
+			opt:     Options{Strict: true, ParamPatterns: map[string]string{"slug": "any"}},
+			yes:     []string{"GET /a", "GET /b/" + id, "GET /e/anything"},
+			no:      []string{"GET /c/1", "GET /d/1.csv"},
+			skipped: 2,
+		},
+		{
 			name: "preflight follows the path, unless the document has its own",
 			ops: []Operation{op(true, "POST", "/a"), op(false, "POST", "/b"), op(true, "POST", "/c"),
 				op(false, "OPTIONS", "/c")},

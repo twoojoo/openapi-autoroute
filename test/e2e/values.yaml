@@ -4,6 +4,7 @@ config:
     parentRefs: [{name: public, namespace: gateways}]
     hostnames: [api.example.com]
     removal: {policy: delayed, after: 15s}
+    settle: 12s
   services:
     - name: orders
       namespace: shop
@@ -11,6 +12,8 @@ config:
       spec: {path: /openapi.json}
       exclude:
         - /internal/**
+      hostnames: [api.example.com, app.example.com]
+      denyPrefixes: [/orders, /internal]
       extraPaths: [{type: PathPrefix, value: /ws}]
     - name: catalog
       namespace: shop
