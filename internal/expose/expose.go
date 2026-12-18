@@ -5,6 +5,7 @@ package expose
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -47,6 +48,8 @@ type Options struct {
 	Preflight     bool
 	Strict        bool
 	Timeout       string
+	// Private lists operations private in other running versions.
+	Private []Operation
 }
 
 // Excluded tells whether an exclude pattern covers the path template.
@@ -92,13 +95,108 @@ type blocker struct {
 	method string // empty: every method
 	segs   []segment
 	open   bool // anything may follow
+	// elsewhere is the shape of a path private in another version only. This
+	// version may publish that very path, to its own pods.
+	elsewhere string
 }
 
-// Build turns public operations into matches. A parameter such as
+// Resolved is how a public operation is matched.
+type Resolved struct {
+	Operation
+	Type, Value string
+}
+
+// Build turns public operations into the matches of a route.
+func Build(ops []Operation, opt Options) ([]Endpoint, []Skipped) {
+	resolved, skipped := Resolve(ops, opt)
+	var out []Endpoint
+	seen := map[Endpoint]bool{}
+	for _, e := range Endpoints(resolved, ops, opt) {
+		if !seen[e.Endpoint] {
+			seen[e.Endpoint] = true
+			out = append(out, e.Endpoint)
+		}
+	}
+	Sort(out)
+	return out, skipped
+}
+
+// ForOperation is an endpoint with the operation it is there for: they differ
+// in the method when the endpoint is a preflight.
+type ForOperation struct {
+	Endpoint
+	Operation Operation
+}
+
+// Endpoints lists the matches of resolved operations, with their preflights.
+func Endpoints(resolved []Resolved, ops []Operation, opt Options) []ForOperation {
+	declaresOptions := map[string]bool{}
+	for _, o := range ops {
+		if o.Method == "OPTIONS" {
+			declaresOptions[o.Path] = true
+		}
+	}
+	var out []ForOperation
+	for _, r := range resolved {
+		out = append(out, ForOperation{Endpoint{r.Path, r.Method, r.Type, r.Value, opt.Timeout}, r.Operation})
+		if opt.Preflight && !declaresOptions[r.Path] {
+			out = append(out, ForOperation{Endpoint{r.Path, "OPTIONS", r.Type, r.Value, opt.Timeout}, r.Operation})
+		}
+	}
+	return out
+}
+
+func Sort(eps []Endpoint) {
+	sort.Slice(eps, func(i, j int) bool {
+		a, b := eps[i], eps[j]
+		if a.Template != b.Template {
+			return a.Template < b.Template
+		}
+		if a.Method != b.Method {
+			return a.Method < b.Method
+		}
+		return a.Value < b.Value
+	})
+}
+
+var anyParam = regexp.MustCompile(`\{[^{}]*\}`)
+
+// Shape is a path without the names of its parameters.
+func Shape(path string) string { return anyParam.ReplaceAllString(path, "{}") }
+
+// Accepts tells whether wide takes every path that narrow takes. The two must
+// have the same shape.
+func Accepts(wide, narrow Operation, patterns map[string]string) bool {
+	w, err1 := parse(wide.Operation, patterns)
+	n, err2 := parse(narrow.Operation, patterns)
+	if err1 != nil || err2 != nil || len(w) != len(n) {
+		return false
+	}
+	for i := range w {
+		if w[i].mixed != n[i].mixed || !includes(w[i].kind, n[i].kind) {
+			return false
+		}
+	}
+	return true
+}
+
+func includes(wide, narrow spec.Param) bool {
+	switch {
+	case wide.Kind == "":
+		return true
+	case wide.Kind == "enum" && narrow.Kind == "enum":
+		return len(without(narrow.Enum, wide.Enum)) == 0
+	case wide.Kind == "number" && narrow.Kind == "integer":
+		return true
+	}
+	return wide.Kind == narrow.Kind && wide.Kind != "enum"
+}
+
+// Resolve decides how each public operation is matched. A parameter such as
 // /orders/{id} would also match a private /orders/export: that word is carved
 // out of the regex. When that cannot be done exactly the operation is left
 // out, never published too wide.
-func Build(ops []Operation, opt Options) ([]Endpoint, []Skipped) {
+func Resolve(ops []Operation, opt Options) ([]Resolved, []Skipped) {
 	type parsed struct {
 		Operation
 		segs []segment
@@ -107,22 +205,34 @@ func Build(ops []Operation, opt Options) ([]Endpoint, []Skipped) {
 	var blockers []blocker
 	var skipped []Skipped
 
+	block := func(o Operation, foreign bool) {
+		b := unparsed(o)
+		if segs, err := parse(o.Operation, opt.ParamPatterns); err == nil {
+			b = blocker{name: o.Method + " " + o.Path, method: o.Method, segs: segs}
+		}
+		if foreign {
+			b.elsewhere = Shape(o.Path)
+		}
+		blockers = append(blockers, b)
+	}
 	for _, o := range ops {
+		if !o.Public || Excluded(opt.Exclude, o.Path) {
+			block(o, false)
+			continue
+		}
 		segs, err := parse(o.Operation, opt.ParamPatterns)
-		private := !o.Public || Excluded(opt.Exclude, o.Path)
 		switch {
-		case err != nil && !private:
-			skipped = append(skipped, Skipped{o.Method, o.Path, err.Error()})
 		case err != nil:
-			blockers = append(blockers, unparsed(o))
-		case private:
-			blockers = append(blockers, blocker{name: o.Method + " " + o.Path, method: o.Method, segs: segs})
+			skipped = append(skipped, Skipped{o.Method, o.Path, err.Error()})
 		case opt.Strict && unknown(segs) != "":
 			skipped = append(skipped, Skipped{o.Method, o.Path, fmt.Sprintf(
 				"strict: parameter %q has no format, give it one in the document or with paramPatterns", unknown(segs))})
 		default:
 			public = append(public, parsed{o, segs})
 		}
+	}
+	for _, o := range opt.Private {
+		block(o, true)
 	}
 	for _, e := range opt.Exclude {
 		b := blocker{name: "exclude " + e}
@@ -139,41 +249,20 @@ func Build(ops []Operation, opt Options) ([]Endpoint, []Skipped) {
 		blockers = append(blockers, b)
 	}
 
-	var out []Endpoint
-	declaresOptions := map[string]bool{}
-	for _, o := range ops {
-		if o.Method == "OPTIONS" {
-			declaresOptions[o.Path] = true
-		}
-	}
-	seen := map[Endpoint]bool{}
-	add := func(e Endpoint) {
-		if !seen[e] {
-			seen[e] = true
-			out = append(out, e)
-		}
-	}
+	var out []Resolved
 	for _, o := range public {
-		typ, value, err := match(o.Method, o.segs, blockers)
+		relevant := blockers
+		if len(opt.Private) > 0 {
+			shape := Shape(o.Path)
+			relevant = slices.DeleteFunc(slices.Clone(blockers), func(b blocker) bool { return b.elsewhere == shape })
+		}
+		typ, value, err := match(o.Method, o.segs, relevant)
 		if err != nil {
 			skipped = append(skipped, Skipped{o.Method, o.Path, err.Error()})
 			continue
 		}
-		add(Endpoint{o.Path, o.Method, typ, value, opt.Timeout})
-		if opt.Preflight && !declaresOptions[o.Path] {
-			add(Endpoint{o.Path, "OPTIONS", typ, value, opt.Timeout})
-		}
+		out = append(out, Resolved{o.Operation, typ, value})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.Template != b.Template {
-			return a.Template < b.Template
-		}
-		if a.Method != b.Method {
-			return a.Method < b.Method
-		}
-		return a.Value < b.Value
-	})
 	sort.Slice(skipped, func(i, j int) bool {
 		a, b := skipped[i], skipped[j]
 		return a.Template+" "+a.Method < b.Template+" "+b.Method

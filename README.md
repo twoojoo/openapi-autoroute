@@ -24,6 +24,12 @@ A `/orders` prefix route exposes everything under it, including the endpoint som
 month for internal use. Here the public surface is the list of marked operations, by method and
 path. Everything else is a 404 at the gateway.
 
+## Rolling updates
+
+While old and new pods run side by side, a new endpoint goes only to new pods and a removed one only to
+old pods, until the last of them is gone. Endpoints that do not change notice nothing. Rollbacks and
+failed releases work the same way. See [docs/rollouts.md](docs/rollouts.md).
+
 ## Quick start
 
 1. Mark what is public, in the document your service serves:
@@ -93,10 +99,12 @@ Under `defaults` or in a service:
 | `parentRefs` | required | Gateways: `name`, `namespace`, `sectionName` |
 | `hostnames` | required | Public host names |
 | `expose` | `marked` | `marked`: only `x-expose: true`. `all`: everything except `x-expose: false` |
-| `removal.policy` | `delayed` | When an operation leaves the document: `delayed`, `immediate` or `manual` |
-| `removal.after` | `5m` | Grace period for `delayed` |
+| `removal.policy` | `drain` | When an operation leaves the document. `drain`: routed to the old pods until they are gone. `immediate`: closed at the first ready new pod. `delayed`: kept for `removal.after`. `manual`: kept until you confirm |
+| `removal.after` | `5m` | Grace period for `delayed`, and for `drain` when versions are not visible |
+| `rollout.byVersion` | `true` | Read the document of each running version and route by version. Needs read access to pods, ReplicaSets and EndpointSlices, and write access to Services |
+| `rollout.readinessGate` | `false` | Open the [readiness gate](docs/rollouts.md#the-readiness-gate) of pods that have one |
 | `maxRemovalPercent` | `50` | If more than this share would go at once, nothing goes until you confirm. Up to 5 removals are always allowed |
-| `settle` | `5m` | How long the document must keep showing a more permissive version of an operation it already had (private to public, or a parameter that lost its format) before it is believed. At least 3 reads in a row |
+| `settle` | `5m` | How long the document must keep showing a more permissive version of an operation it already had (private to public, or a parameter that lost its format) before it is believed. At least 3 reads in a row. Only used when versions are not visible |
 | `strict` | `false` | Do not publish operations with a parameter of unknown format. Recommended: such a parameter may also match paths missing from the document. `any` in `paramPatterns` is an answer too |
 | `timeouts.request` | gateway | Whole time a request may take, such as `120s`; `0s` is no limit. When not set the gateway decides: 15 seconds on Envoy Gateway 1.7, then a 504 |
 | `preflight` | `true` | Also route `OPTIONS` on public paths, for CORS |
@@ -118,10 +126,11 @@ A full example is in [examples/config.yaml](examples/config.yaml).
 
 | Event | Effect |
 |---|---|
-| New public operation | Routed at the next cycle |
-| Operation gone from the document | Removed according to `removal`. The wait avoids flapping during a rollout, when old and new pods serve different documents |
-| Private operation becomes public | Routed after `settle`, so that an old pod cannot undo a revocation during a rollout |
-| Operation still there but no longer public, or excluded | Removed at once |
+| New public operation | Routed to the pods that have it, as soon as one is ready |
+| Operation gone from the document | Removed according to `removal` |
+| Private operation becomes public | Routed to the new pods. When versions are not visible, after `settle` |
+| Operation still there but no longer public | Closed at the first ready pod that says so |
+| Operation excluded in the configuration | Removed at the next cycle |
 | Document unreachable, broken or empty | Routes stay as they are |
 | Service removed from the configuration | Its routes follow `defaults.removal` |
 | Two services claim the same method, path and host | The first in the file wins, the other is reported |
@@ -158,7 +167,8 @@ Read [docs/security.md](docs/security.md) for what this does and does not protec
 - Paths are published as they are in the document: no rewriting, and `servers` is ignored.
 - `HEAD` is routed only if documented.
 - Greedy parameters (`{path*}`) and external `$ref`s are skipped, and reported.
-- A changed document is noticed within one `interval`.
+- A new version of a service is noticed at once; a document that changes without a release, within one
+  `interval`.
 
 ## Performance
 
@@ -179,8 +189,8 @@ cut them.
 On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operations`,
 `autoroute_pending_removals`, `autoroute_settling_changes`, `autoroute_removals_held`, `autoroute_spec_up`,
 `autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`,
-`autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
-`autoroute_last_cycle_timestamp_seconds`.
+`autoroute_rolling_out`, `autoroute_pinned_endpoints`, `autoroute_gated_pods`, `autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
+`autoroute_last_cycle_timestamp_seconds`, `autoroute_cycle_duration_seconds`.
 
 ## Development
 
@@ -189,6 +199,8 @@ make test   # vet, unit and property tests
 make fuzz   # a minute of fuzzing
 make e2e    # throwaway k3s in Docker with Envoy Gateway
 make scale  # large documents: correctness, latency, memory
+make rollout # releases, failures and rollbacks under traffic
+ROUNDS=1600 go test -run RandomReleases ./internal/engine   # more random releases than usual
 ```
 
 ## License

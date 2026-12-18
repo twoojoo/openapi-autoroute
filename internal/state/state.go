@@ -51,6 +51,10 @@ type Service struct {
 	// have to be deleted.
 	Former []string `json:"former,omitempty"`
 	Ops    []Op     `json:"ops"`
+	// Version is the one running alone when Ops was written.
+	Version string `json:"version,omitempty"`
+	// Versions holds the operations of each one while several are running.
+	Versions map[string][]Op `json:"versions,omitempty"`
 	// RemovedSince is set when the service left the configuration.
 	RemovedSince *time.Time `json:"removedSince,omitempty"`
 	// Pruned confirms the removal of a service that left the configuration.
@@ -60,7 +64,8 @@ type Service struct {
 type Policy struct {
 	Removal    config.Removal
 	MaxPercent int
-	Settle     time.Duration
+	// Settle is negative when the document is known to be the current one.
+	Settle time.Duration
 }
 
 type Report struct {
@@ -86,7 +91,7 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 		}
 		current[k] = true
 		fresh := Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose}
-		if old, ok := before[k]; ok {
+		if old, ok := before[k]; ok && p.Settle >= 0 {
 			fresh = settle(old, fresh, now, p.Settle)
 		}
 		next = append(next, fresh)
@@ -116,7 +121,7 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 		}
 	}
 	var r Report
-	if leaving > guardFloor && leaving*100 > public*p.MaxPercent {
+	if TooMany(leaving, public, p.MaxPercent) {
 		r.Held = true
 		kept = append(kept, expired...)
 	}
@@ -128,6 +133,11 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 	next = append(next, kept...)
 	Sort(next)
 	return next, r
+}
+
+// TooMany tells whether a share of operations is too large to go at once.
+func TooMany(leaving, public, maxPercent int) bool {
+	return leaving > guardFloor && leaving*100 > public*maxPercent
 }
 
 // settle combines a known operation with its version in a fresh document.
@@ -215,10 +225,20 @@ func Operations(ops []Op) []expose.Operation {
 	out := make([]expose.Operation, len(ops))
 	for i, o := range ops {
 		out[i] = expose.Operation{
-			Operation: spec.Operation{Path: o.Path, Method: o.Method, Params: o.Params},
+			Operation: spec.Operation{Path: o.Path, Method: o.Method, Params: o.Params, Expose: o.Mark},
 			Public:    o.Public,
 		}
 	}
+	return out
+}
+
+// From is the reverse of Operations.
+func From(ops []expose.Operation) []Op {
+	out := make([]Op, len(ops))
+	for i, o := range ops {
+		out[i] = Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose}
+	}
+	Sort(out)
 	return out
 }
 

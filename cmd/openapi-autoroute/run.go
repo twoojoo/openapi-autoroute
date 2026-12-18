@@ -47,7 +47,8 @@ func run(ctx context.Context, args []string) error {
 	defer hs.Close()
 
 	log.Info("starting", "version", version, "mode", cfg.Mode, "services", len(cfg.Services), "interval", cfg.Interval.Std().String())
-	l := &loop{log: log, srv: srv, file: c.config, cfg: cfg, cluster: cluster, instance: c.instance, last: map[string]string{}}
+	l := &loop{log: log, srv: srv, file: c.config, cfg: cfg, cluster: cluster, instance: c.instance, last: map[string]string{},
+		changes: cluster.Changes(), memory: engine.NewMemory()}
 	if *elect {
 		id, err := os.Hostname()
 		if err != nil {
@@ -87,17 +88,46 @@ type loop struct {
 	observer *engine.ReadOnly
 	instance string
 	last     map[string]string // what was already logged, per service
+	changes  <-chan struct{}
+	memory   *engine.Memory
+	again    time.Duration // when something is half way
 }
+
+// calm groups the events of one moment into one cycle.
+const calm = 200 * time.Millisecond
 
 func (l *loop) run(ctx context.Context) {
 	l.srv.Leading()
+	var full time.Time
 	for {
-		l.reload()
-		l.cycle(ctx)
+		quick := time.Since(full) < l.cfg.Interval.Std()
+		start := time.Now()
+		if !quick {
+			l.reload()
+			full = start
+		}
+		l.cycle(ctx, quick)
+		took := time.Since(start)
+		l.srv.Took(took)
+
+		next := time.Until(full.Add(l.cfg.Interval.Std()))
+		if l.again > 0 {
+			next = min(next, max(l.again, took))
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(l.cfg.Interval.Std()):
+		case <-time.After(next):
+		case <-l.changes:
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(max(calm, took)): // never busy more than half of the time
+			}
+			select {
+			case <-l.changes: // seen by the cycle about to start
+			default:
+			}
 		}
 	}
 }
@@ -114,7 +144,8 @@ func (l *loop) reload() {
 	l.cfg = cfg
 }
 
-func (l *loop) cycle(ctx context.Context) {
+func (l *loop) cycle(ctx context.Context, quick bool) {
+	l.again = 0
 	cluster := l.cluster
 	if l.cfg.Mode == config.ModeObserve {
 		if l.observer == nil {
@@ -126,7 +157,10 @@ func (l *loop) cycle(ctx context.Context) {
 	}
 	fetcher := spec.NewFetcher(l.cfg.Timeout.Std())
 	e := &engine.Engine{
-		Cluster: cluster, Instance: l.instance, Now: time.Now,
+		Cluster: cluster, Instance: l.instance, Now: time.Now, Quick: quick, Memory: l.memory,
+		FetchPod: func(ctx context.Context, s config.Service, address string) ([]byte, error) {
+			return fetcher.FetchFrom(ctx, s.SpecURL(), address)
+		},
 		Fetch: func(ctx context.Context, s config.Service) ([]byte, error) { return fetcher.Fetch(ctx, s.SpecURL()) },
 	}
 	rs, err := e.Cycle(ctx, l.cfg)
@@ -140,6 +174,9 @@ func (l *loop) cycle(ctx context.Context) {
 	}
 	for _, r := range rs {
 		l.report(r)
+		if r.Again > 0 && l.observer == nil && (l.again == 0 || r.Again < l.again) {
+			l.again = r.Again
+		}
 	}
 	l.srv.Observe(rs, l.cfg.Interval.Std())
 }
@@ -170,6 +207,14 @@ func (l *loop) report(r engine.Result) {
 		held = "too many operations disappeared at once: check the document, then run prune to confirm"
 	}
 	l.once(r.Service, "held", "removals suspended", held)
+	if l.last[r.Service+"/rollout"] != r.Rollout {
+		l.last[r.Service+"/rollout"] = r.Rollout
+		if r.Rollout == "" {
+			l.log.Info("one version left", "service", r.Service)
+		} else {
+			l.log.Info("several versions running", "service", r.Service, "versions", r.Rollout, "pinned", len(r.Pinned))
+		}
+	}
 	l.once(r.Service, "settling", "the document became more permissive, waiting for it to settle", strings.Join(r.Settling, "; "))
 	var skipped []string
 	for _, s := range r.Skipped {

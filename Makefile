@@ -1,6 +1,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 
-.PHONY: build test fuzz chart e2e scale image
+.PHONY: build test fuzz chart e2e scale rollout image
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X main.version=$(VERSION)' -o openapi-autoroute ./cmd/openapi-autoroute
@@ -9,7 +9,7 @@ test:
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo 'run gofmt -w .'; exit 1; }
 	go vet ./...
 	go test -race -short ./...
-	go test ./internal/expose
+	go test ./internal/expose ./internal/rollout ./internal/engine
 
 fuzz:
 	go test -run xxx -fuzz FuzzNotWords -fuzztime 30s ./internal/expose
@@ -29,3 +29,7 @@ scale:
 
 image:
 	docker build --build-arg VERSION=$(VERSION) -t openapi-autoroute:$(VERSION) .
+
+# Releases under traffic.
+rollout:
+	test/e2e/rollout.sh

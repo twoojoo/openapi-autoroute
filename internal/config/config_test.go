@@ -44,7 +44,7 @@ func TestDefaultsAndOverrides(t *testing.T) {
 		t.Errorf("top level defaults: %+v", c)
 	}
 	o, g := c.Services[0], c.Services[1]
-	if o.Expose != ExposeMarked || o.Removal.Policy != RemovalDelayed || o.Removal.After.Std() != 5*time.Minute ||
+	if o.Expose != ExposeMarked || o.Removal.Policy != RemovalDrain || !*o.Rollout.ByVersion || *o.Rollout.ReadinessGate || o.Removal.After.Std() != 5*time.Minute ||
 		*o.MaxRemovalPercent != 50 || !*o.Preflight || o.SpecURL() != "http://orders.shop.svc:80/openapi.json" {
 		t.Errorf("orders: %+v", o)
 	}
@@ -83,6 +83,7 @@ func TestRefuses(t *testing.T) {
 		{"value: /socket.io", "value: socket", "not a valid path"},
 		{"denyPrefixes: [/api]", "denyPrefixes: [api]", "not a valid path"},
 		{"denyPrefixes: [/api]", "denyPrefixes: [/socket.io/]", "also in the extraPaths of service catalog"},
+		{"strict: true", "rollout: {readinessGate: true}", "needs rollout.byVersion and spec.path"},
 		{"defaults:", "interval: 10\ndefaults:", "not a duration"},
 		{"defaults:", "interval: 10ms\ndefaults:", "at least 1s"},
 	} {

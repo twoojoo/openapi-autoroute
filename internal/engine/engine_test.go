@@ -64,6 +64,15 @@ func (f *fake) States(context.Context) (map[string]state.Service, error) {
 func (f *fake) SaveState(_ context.Context, s state.Service) error { f.states[s.Name] = s; return nil }
 func (f *fake) DeleteState(_ context.Context, n string) error      { delete(f.states, n); return nil }
 
+func (f *fake) Pods(context.Context, config.Service) (*Pods, error) { return nil, ErrNoCluster }
+func (f *fake) EnsureService(context.Context, config.Service, PodVersion) (bool, error) {
+	return false, errors.New("unexpected")
+}
+func (f *fake) VersionServices(context.Context, string) ([]VersionService, error) { return nil, nil }
+func (f *fake) DeleteService(context.Context, string, string) error               { return nil }
+func (f *fake) OpenGate(context.Context, string, string) error                    { return nil }
+func (f *fake) Tell(context.Context, string, string, string) error                { return nil }
+
 func (f *fake) matches() string {
 	var out []string
 	for _, r := range f.routes {
@@ -76,11 +85,12 @@ func (f *fake) matches() string {
 }
 
 type world struct {
-	t    *testing.T
-	f    *fake
-	now  time.Time
-	docs map[string]string // service -> document; missing means down
-	cfg  *config.Config
+	memory *Memory
+	t      *testing.T
+	f      *fake
+	now    time.Time
+	docs   map[string]string // service -> document; missing means down
+	cfg    *config.Config
 }
 
 const base = `
@@ -127,7 +137,10 @@ func doc(ops ...string) string {
 
 func (w *world) cycle() map[string]Result {
 	w.t.Helper()
-	e := Engine{Cluster: w.f, Instance: "default", Now: func() time.Time { return w.now },
+	if w.memory == nil {
+		w.memory = NewMemory()
+	}
+	e := Engine{Cluster: w.f, Instance: "default", Memory: w.memory, Now: func() time.Time { return w.now },
 		Fetch: func(_ context.Context, s config.Service) ([]byte, error) {
 			if d, ok := w.docs[s.Name]; ok {
 				return []byte(d), nil
@@ -438,7 +451,14 @@ func TestFailedApplyDeletesNothing(t *testing.T) {
 	w.f.fail = nil
 	w.cycle()
 	w.want("GET /x")
-	if _, moved := w.f.routes["new/autoroute-a-0"]; !moved || len(w.f.routes) != 1 {
+	if len(w.f.routes) != 2 || len(w.f.states["a"].Former) != 1 {
+		t.Fatal("the old route must be emptied first")
+	}
+	w.cycle()
+	w.now = w.now.Add(settleDelay)
+	w.cycle()
+	w.want("GET /x")
+	if _, moved := w.f.routes["new/autoroute-a-0"]; !moved || len(w.f.routes) != 1 || len(w.f.states["a"].Former) != 0 {
 		t.Fatalf("routes: %v", sortedKeys(w.f.routes))
 	}
 }

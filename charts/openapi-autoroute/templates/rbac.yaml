@@ -3,9 +3,16 @@
 {{- $root := . }}
 {{- $namespaces := .Values.rbac.extraNamespaces }}
 {{- $deny := false }}
+{{- $versions := false }}
+{{- $gate := false }}
+{{- $defaults := .Values.config.defaults | default dict }}
 {{- range .Values.config.services }}
 {{- $namespaces = append $namespaces .namespace }}
 {{- if .denyPrefixes }}{{ $deny = true }}{{ end }}
+{{- if and (hasKey (.spec | default dict) "path") (dig "rollout" "byVersion" (dig "rollout" "byVersion" true $defaults) .) }}
+{{- $versions = true }}
+{{- if dig "rollout" "readinessGate" (dig "rollout" "readinessGate" false $defaults) . }}{{ $gate = true }}{{ end }}
+{{- end }}
 {{- end }}
 apiVersion: v1
 kind: ServiceAccount
@@ -56,6 +63,30 @@ rules:
   - apiGroups: [gateway.envoyproxy.io]
     resources: [httproutefilters]
     verbs: [get, create, patch]
+  {{- end }}
+  {{- if $versions }}
+  # config: rollout.byVersion
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+  {{- end }}
+  {{- if $gate }}
+  # config: rollout.readinessGate
+  - apiGroups: [""]
+    resources: [pods/status]
+    verbs: [patch]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

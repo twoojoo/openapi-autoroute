@@ -23,6 +23,7 @@ const (
 	ExposeMarked = "marked"
 	ExposeAll    = "all"
 
+	RemovalDrain     = "drain"
 	RemovalDelayed   = "delayed"
 	RemovalImmediate = "immediate"
 	RemovalManual    = "manual"
@@ -56,6 +57,7 @@ type Settings struct {
 	Settle Duration `yaml:"settle"`
 	// Timeouts are left to the gateway when not set.
 	Timeouts Timeouts `yaml:"timeouts"`
+	Rollout  Rollout  `yaml:"rollout"`
 	// Strict leaves out operations with a parameter of unknown format.
 	Strict *bool `yaml:"strict"`
 }
@@ -89,6 +91,15 @@ type ParentRef struct {
 type Removal struct {
 	Policy string   `yaml:"policy"`
 	After  Duration `yaml:"after"`
+}
+
+type Rollout struct {
+	// ByVersion reads the document of each running version of the service and
+	// sends every endpoint only to pods that have it.
+	ByVersion *bool `yaml:"byVersion"`
+	// ReadinessGate lets the controller open the gate of pods that wait for
+	// their routes. It needs write access to the status of pods.
+	ReadinessGate *bool `yaml:"readinessGate"`
 }
 
 type ExtraPath struct {
@@ -186,12 +197,14 @@ func (c *Config) setDefaults() {
 	defPtr(&c.ConflictCheck, true)
 	d := &c.Defaults
 	def(&d.Expose, ExposeMarked)
-	def(&d.Removal.Policy, RemovalDelayed)
+	def(&d.Removal.Policy, RemovalDrain)
 	def(&d.Removal.After, Duration(5*time.Minute))
 	defPtr(&d.MaxRemovalPercent, 50)
 	defPtr(&d.Preflight, true)
 	def(&d.Settle, Duration(5*time.Minute))
 	defPtr(&d.Strict, false)
+	defPtr(&d.Rollout.ByVersion, true)
+	defPtr(&d.Rollout.ReadinessGate, false)
 	for i := range c.Services {
 		s := &c.Services[i]
 		def(&s.Service, s.Name)
@@ -212,6 +225,8 @@ func (c *Config) setDefaults() {
 		}
 		def(&s.Settle, d.Settle)
 		def(&s.Timeouts.Request, d.Timeouts.Request)
+		def(&s.Rollout.ByVersion, d.Rollout.ByVersion)
+		def(&s.Rollout.ReadinessGate, d.Rollout.ReadinessGate)
 		if s.Strict == nil {
 			s.Strict = d.Strict
 		}
@@ -320,7 +335,13 @@ func (c *Config) validate() error {
 			}
 		}
 		oneOf(at+": expose", s.Expose, ExposeMarked, ExposeAll)
-		oneOf(at+": removal.policy", s.Removal.Policy, RemovalDelayed, RemovalImmediate, RemovalManual)
+		oneOf(at+": removal.policy", s.Removal.Policy, RemovalDrain, RemovalDelayed, RemovalImmediate, RemovalManual)
+		if *s.Rollout.ReadinessGate && (!*s.Rollout.ByVersion || s.Spec.URL != "") {
+			bad("%s: rollout.readinessGate needs rollout.byVersion and spec.path", at)
+		}
+		if *s.Rollout.ReadinessGate && c.Mode == ModeObserve {
+			bad("%s: rollout.readinessGate needs mode enforce, or pods would wait forever", at)
+		}
 		if p := *s.MaxRemovalPercent; p < 0 || p > 100 {
 			bad("%s: maxRemovalPercent must be between 0 and 100", at)
 		}

@@ -85,6 +85,12 @@ func plan(ctx context.Context, args []string, out io.Writer) error {
 	}
 	fetcher := spec.NewFetcher(cfg.Timeout.Std())
 	e := &engine.Engine{Cluster: ro, Instance: c.instance, Now: time.Now,
+		FetchPod: func(ctx context.Context, s config.Service, address string) ([]byte, error) {
+			if file, ok := specs[s.Name]; ok {
+				return os.ReadFile(file)
+			}
+			return fetcher.FetchFrom(ctx, s.SpecURL(), address)
+		},
 		Fetch: func(ctx context.Context, s config.Service) ([]byte, error) {
 			if file, ok := specs[s.Name]; ok {
 				return os.ReadFile(file)
@@ -133,6 +139,9 @@ func printYAML(out io.Writer, rs []engine.Result) error {
 func printTable(out io.Writer, rs []engine.Result, live bool) {
 	for _, r := range rs {
 		fmt.Fprintf(out, "%s (namespace %s): %d matches in %d routes, %d not published\n", r.Service, r.Namespace, len(r.Endpoints), len(r.Routes), len(r.Skipped))
+		if r.Rollout != "" {
+			fmt.Fprintf(out, "  rollout %s\n", r.Rollout)
+		}
 		if r.Removed {
 			fmt.Fprintf(out, "  ! no longer in the configuration, %d operations waiting for removal\n", r.Pending)
 		}
@@ -148,7 +157,11 @@ func printTable(out io.Writer, rs []engine.Result, live bool) {
 			if m == "" {
 				m = "*"
 			}
-			fmt.Fprintf(w, "  %s\t%s\t%s\n", m, strings.TrimPrefix(e.Template, "extra:"), e.Type)
+			to := ""
+			if vs := r.Pinned[route.Key(e)]; len(vs) > 0 {
+				to = "\tonly version " + strings.Join(vs, ", ")
+			}
+			fmt.Fprintf(w, "  %s\t%s\t%s%s\n", m, strings.TrimPrefix(e.Template, "extra:"), e.Type, to)
 		}
 		for _, rt := range r.Routes {
 			if route.IsDeny(rt) {

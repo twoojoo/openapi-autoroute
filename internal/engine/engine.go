@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
 	"github.com/twoojoo/openapi-autoroute/internal/expose"
+	"github.com/twoojoo/openapi-autoroute/internal/rollout"
 	"github.com/twoojoo/openapi-autoroute/internal/route"
 	"github.com/twoojoo/openapi-autoroute/internal/spec"
 	"github.com/twoojoo/openapi-autoroute/internal/state"
@@ -35,6 +37,18 @@ type Cluster interface {
 	States(ctx context.Context) (map[string]state.Service, error)
 	SaveState(ctx context.Context, s state.Service) error
 	DeleteState(ctx context.Context, name string) error
+
+	// Pods returns the versions running behind a service.
+	Pods(ctx context.Context, svc config.Service) (*Pods, error)
+	// EnsureService puts a Service in front of one version, and tells whether
+	// it has an address yet.
+	EnsureService(ctx context.Context, svc config.Service, v PodVersion) (bool, error)
+	VersionServices(ctx context.Context, namespace string) ([]VersionService, error)
+	DeleteService(ctx context.Context, namespace, name string) error
+	// OpenGate marks the routes of a pod as ready.
+	OpenGate(ctx context.Context, namespace, pod string) error
+	// Tell attaches a message to a pod.
+	Tell(ctx context.Context, namespace, pod, message string) error
 }
 
 // semantic treats nil and empty alike. Plain times are not among the types the
@@ -51,7 +65,14 @@ type Engine struct {
 	Cluster  Cluster
 	Instance string
 	Fetch    func(ctx context.Context, s config.Service) ([]byte, error)
+	// FetchPod reads the document from one pod, given as host:port.
+	FetchPod func(ctx context.Context, s config.Service, address string) ([]byte, error)
 	Now      func() time.Time
+	// Quick is for the cycles between the regular ones: documents that do not
+	// come from a known version are not read again.
+	Quick bool
+	// Memory lives across cycles. Losing it is harmless.
+	Memory *Memory
 }
 
 // Result describes what happened to one service in one cycle.
@@ -76,6 +97,17 @@ type Result struct {
 	SpecErr error
 	// Err means the cluster could not be brought to the desired state.
 	Err error
+	// Rollout describes the versions running side by side, if more than one.
+	Rollout string
+	// Pinned says which versions an endpoint goes to, by route.Key.
+	Pinned  map[string][]string
+	moving  bool         // a change that matters to requests was just written
+	emptied bool         // some routes are still to be deleted
+	early   []PodVersion // versions that need a Service in advance
+	// Gated counts the pods waiting for their routes.
+	Gated int
+	// Again asks for another cycle soon: something is half way.
+	Again time.Duration
 	// Rejected lists routes the gateway did not accept.
 	Rejected []string
 }
@@ -83,6 +115,9 @@ type Result struct {
 // Cycle reconciles every service once. The error is for failures that stop
 // the whole cycle; those of a single service are in its result.
 func (e *Engine) Cycle(ctx context.Context, cfg *config.Config) ([]Result, error) {
+	if e.Memory == nil {
+		e.Memory = NewMemory()
+	}
 	states, err := e.Cluster.States(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read state: %w", err)
@@ -122,7 +157,7 @@ func (e *Engine) Cycle(ctx context.Context, cfg *config.Config) ([]Result, error
 		foreign, foreignErr = e.Cluster.ForeignRoutes(ctx)
 	}
 
-	docs := e.fetchAll(ctx, cfg.Services)
+	docs := e.fetchAll(ctx, cfg, states)
 	claims := map[string]string{}
 	configured := map[string]bool{}
 	var results []Result
@@ -160,9 +195,16 @@ func (e *Engine) Cycle(ctx context.Context, cfg *config.Config) ([]Result, error
 type fetched struct {
 	doc *spec.Document
 	err error
+	// pods is set when the versions of the service are known.
+	pods *Pods
+	// old is true when the document was not read in this cycle.
+	old bool
+	// blind says why they are not, if they should be.
+	blind error
 }
 
-func (e *Engine) fetchAll(ctx context.Context, svcs []config.Service) []fetched {
+func (e *Engine) fetchAll(ctx context.Context, cfg *config.Config, states map[string]state.Service) []fetched {
+	svcs := cfg.Services
 	out := make([]fetched, len(svcs))
 	slots := make(chan struct{}, 8)
 	var wg sync.WaitGroup
@@ -172,6 +214,33 @@ func (e *Engine) fetchAll(ctx context.Context, svcs []config.Service) []fetched 
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			if *s.Rollout.ByVersion && s.Spec.Path != "" {
+				pods, err := e.Cluster.Pods(ctx, s)
+				if err == nil {
+					out[i].pods = pods
+					e.readVersions(ctx, s, pods, states[s.Name], cfg.Interval.Std())
+					return
+				}
+				if !errors.Is(err, ErrNoCluster) {
+					out[i].blind = err
+				}
+			}
+			key := s.Namespace + "/" + s.Name
+			if e.Quick {
+				e.Memory.mu.Lock()
+				f, ok := e.Memory.whole[key]
+				e.Memory.mu.Unlock()
+				if ok {
+					f.old, f.blind = true, out[i].blind
+					out[i] = f
+					return
+				}
+			}
+			defer func() {
+				e.Memory.mu.Lock()
+				e.Memory.whole[key] = out[i]
+				e.Memory.mu.Unlock()
+			}()
 			b, err := e.Fetch(ctx, s)
 			if err == nil {
 				out[i].doc, err = spec.Parse(b)
@@ -186,62 +255,117 @@ func (e *Engine) fetchAll(ctx context.Context, svcs []config.Service) []fetched 
 func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, prev state.Service, known bool, live []gwv1.HTTPRoute, claims map[string]string) Result {
 	r := Result{Service: svc.Name, Namespace: svc.Namespace, SpecErr: f.err}
 	next := state.Service{Name: svc.Name, Namespace: svc.Namespace, Former: former(prev, svc.Namespace), Ops: prev.Ops}
-	if f.err == nil {
-		r.Warnings = append(r.Warnings, f.doc.Warnings...)
-		ops := make([]expose.Operation, len(f.doc.Operations))
-		for i, o := range f.doc.Operations {
-			public := svc.Expose == config.ExposeAll
-			if o.Expose != nil {
-				public = *o.Expose
-			}
-			ops[i] = expose.Operation{Operation: o, Public: public}
-		}
-		var rep state.Report
-		next.Ops, rep = state.Merge(prev.Ops, ops, e.Now(), state.Policy{Removal: svc.Removal, MaxPercent: *svc.MaxRemovalPercent, Settle: svc.Settle.Std()})
-		r.Pending, r.Held = rep.Pending, rep.Held
+	if f.blind != nil {
+		r.Warnings = append(r.Warnings, "versions are not visible, every endpoint goes to all pods: "+f.blind.Error())
+	}
+	var placed []rollout.Placed
+	if f.pods != nil {
+		placed = e.byVersion(svc, f.pods, prev, &next, &r)
+	} else {
+		placed = e.together(svc, f, prev, &next, &r)
 	}
 
-	for _, o := range next.Ops {
-		if o.Next != nil {
-			r.Settling = append(r.Settling, o.Method+" "+o.Path)
-		}
+	var wanted []rollout.Placed
+	for _, ep := range route.Extra(svc.ExtraPaths) {
+		wanted = append(wanted, rollout.Placed{Endpoint: ep, Anywhere: true})
 	}
-
-	// Also without a fresh document: the configuration may have changed, and
-	// an exclusion must work while the service is down.
-	eps, skipped := expose.Build(state.Operations(next.Ops), expose.Options{
-		Exclude: svc.Exclude, ParamPatterns: svc.ParamPatterns, Preflight: *svc.Preflight, Strict: *svc.Strict,
-		Timeout: route.Timeout(svc.Timeouts),
-	})
-	r.Skipped = skipped
-	for _, ep := range append(route.Extra(svc.ExtraPaths), eps...) {
-		if owner := claim(claims, svc, ep); owner != "" {
+	for _, p := range append(wanted, placed...) {
+		if owner := claim(claims, svc, p.Endpoint); owner != "" {
 			r.Skipped = append(r.Skipped, expose.Skipped{
-				Method: ep.Method, Template: ep.Template, Reason: "already routed to service " + owner,
+				Method: p.Method, Template: p.Template, Reason: "already routed to service " + owner,
 			})
 			continue
 		}
-		r.Endpoints = append(r.Endpoints, ep)
+		r.Endpoints = append(r.Endpoints, p.Endpoint)
+		if len(p.Versions) > 0 {
+			if r.Pinned == nil {
+				r.Pinned = map[string][]string{}
+			}
+			r.Pinned[route.Key(p.Endpoint)] = p.Versions
+		}
 	}
-	r.Routes = route.Build(svc, e.Instance, r.Endpoints, next.Ops, live)
+	waiting := e.arrange(ctx, svc, append(wanted, placed...), f.pods, next.Ops, live, &r)
 	r.Routes = append(r.Routes, route.Deny(svc, e.Instance)...) // last: nothing is denied before it is published
 
 	// The state goes first: if a later step fails, the next cycle still knows
 	// when each operation went missing.
-	if known || f.err == nil {
+	if known || r.SpecErr == nil {
 		if !known || !semantic.DeepEqual(prev, next) {
 			if err := e.Cluster.SaveState(ctx, next); err != nil {
-				r.Err = fmt.Errorf("save state: %w", err)
+				r.Err = errors.Join(r.Err, fmt.Errorf("save state: %w", err))
 				return r
 			}
 		}
 	}
 	e.apply(ctx, r.Routes, live, &r)
-	if r.Err == nil && len(next.Former) > 0 {
+	if r.Err == nil && !r.emptied && len(next.Former) > 0 {
+		for _, ns := range next.Former {
+			r.Err = errors.Join(r.Err, e.dropServices(ctx, ns, svc.Name, nil, 0))
+		}
 		next.Former = nil
-		r.Err = e.Cluster.SaveState(ctx, next)
+		r.Err = errors.Join(r.Err, e.Cluster.SaveState(ctx, next))
 	}
+	e.finish(ctx, svc, f.pods, live, waiting, &r)
 	return r
+}
+
+// published adds what the configuration says to a document.
+func published(svc config.Service, ops []spec.Operation) []expose.Operation {
+	out := make([]expose.Operation, len(ops))
+	for i, o := range ops {
+		public := svc.Expose == config.ExposeAll
+		if o.Expose != nil {
+			public = *o.Expose
+		}
+		out[i] = expose.Operation{Operation: o, Public: public}
+	}
+	return out
+}
+
+func options(svc config.Service) expose.Options {
+	return expose.Options{
+		Exclude: svc.Exclude, ParamPatterns: svc.ParamPatterns, Preflight: *svc.Preflight, Strict: *svc.Strict,
+		Timeout: route.Timeout(svc.Timeouts),
+	}
+}
+
+// together treats the service as a whole: one document, from any pod.
+func (e *Engine) together(svc config.Service, f fetched, prev state.Service, next *state.Service, r *Result) []rollout.Placed {
+	if f.err == nil {
+		r.Warnings = append(r.Warnings, f.doc.Warnings...)
+	}
+	key := svc.Namespace + "/" + svc.Name
+	if rep, ok := e.Memory.reports[key]; ok && f.old {
+		r.Pending, r.Held = rep.Pending, rep.Held
+	}
+	if f.err == nil && !f.old {
+		rem := svc.Removal
+		if rem.Policy == config.RemovalDrain {
+			rem.Policy = config.RemovalDelayed // nobody knows when the last old pod goes
+		}
+		var rep state.Report
+		next.Ops, rep = state.Merge(prev.Ops, published(svc, f.doc.Operations), e.Now(), state.Policy{Removal: rem, MaxPercent: *svc.MaxRemovalPercent, Settle: svc.Settle.Std()})
+		r.Pending, r.Held = rep.Pending, rep.Held
+		e.Memory.reports[key] = rep
+	}
+	for _, o := range next.Ops {
+		if o.Next != nil {
+			r.Settling = append(r.Settling, o.Method+" "+o.Path)
+		}
+	}
+	// Also without a fresh document: the configuration may have changed, and
+	// an exclusion must work while the service is down.
+	return everywhere(next.Ops, options(svc), r)
+}
+
+func everywhere(ops []state.Op, opt expose.Options, r *Result) []rollout.Placed {
+	eps, skipped := expose.Build(state.Operations(ops), opt)
+	r.Skipped = skipped
+	out := make([]rollout.Placed, len(eps))
+	for i, ep := range eps {
+		out[i] = rollout.Placed{Endpoint: ep, Anywhere: true}
+	}
+	return out
 }
 
 // former returns the namespaces, other than the current one, that may still
@@ -276,7 +400,7 @@ func (e *Engine) retire(ctx context.Context, rem config.Removal, s state.Service
 		return
 	}
 	if e.apply(ctx, nil, live, r); r.Err == nil {
-		r.Err = e.Cluster.DeleteState(ctx, s.Name)
+		r.Err = errors.Join(e.dropServices(ctx, s.Namespace, s.Name, nil, 0), e.Cluster.DeleteState(ctx, s.Name))
 	}
 }
 
@@ -310,7 +434,7 @@ func (e *Engine) apply(ctx context.Context, want, live []gwv1.HTTPRoute, r *Resu
 				continue
 			}
 		}
-		r.Changed = true
+		r.Changed, r.moving = true, true
 		if err := e.Cluster.Apply(ctx, w); err != nil {
 			errs = append(errs, fmt.Errorf("apply %s: %w", k, err))
 			// A path may have moved here from a route about to go. Nothing
@@ -322,7 +446,25 @@ func (e *Engine) apply(ctx context.Context, want, live []gwv1.HTTPRoute, r *Resu
 		if incomplete {
 			break
 		}
+		if l := byName[k]; !route.IsDeny(l) {
+			has := route.Matches(l)
+			moved := slices.ContainsFunc(slices.Collect(maps.Keys(has)), func(m string) bool { return after[m] })
+			if moved { // traffic first, the rest at a later cycle
+				r.Changed, r.moving, r.emptied, r.Again = true, true, true, soon
+				if err := e.Cluster.Apply(ctx, route.Empty(l)); err != nil {
+					errs = append(errs, fmt.Errorf("empty %s: %w", k, err))
+				}
+				continue
+			}
+			empty := e.Memory.lasting(k+" empty", len(has) == 0, e.Now())
+			if len(want) > 0 && len(has) == 0 && empty < settleDelay {
+				r.emptied, r.Again = true, soon
+				continue
+			}
+			e.Memory.lasting(k+" empty", false, e.Now())
+		}
 		r.Changed = true
+		r.moving = r.moving || len(route.Matches(byName[k])) > 0
 		if err := e.Cluster.Delete(ctx, byName[k]); err != nil {
 			errs = append(errs, fmt.Errorf("delete %s: %w", k, err))
 		}
@@ -339,7 +481,7 @@ func (e *Engine) apply(ctx context.Context, want, live []gwv1.HTTPRoute, r *Resu
 	}
 	sort.Strings(r.Added)
 	sort.Strings(r.Dropped)
-	r.Err = errors.Join(errs...)
+	r.Err = errors.Join(append([]error{r.Err}, errs...)...)
 }
 
 func same(want, live gwv1.HTTPRoute) bool {

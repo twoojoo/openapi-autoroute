@@ -5,6 +5,7 @@
 //	probe mark FILE                       copy a document, marking 3 operations in 4 as public
 //	probe check ADDR HOST FILE TIMEOUT    wait until public operations answer 200 and private ones 404
 //	probe load ADDR HOST FILE PREFIX TIME measure the latency of the public operations
+//	probe watch ADDR HOST KIND:PATH ...   send requests until SIGINT, then judge the answers
 package main
 
 import (
@@ -63,6 +64,8 @@ func run(a []string) error {
 			return err
 		}
 		return load(a[1], a[2], a[3], a[4], d)
+	case len(a) > 3 && a[0] == "watch":
+		return watch(a[1], a[2], a[3:])
 	}
 	return errors.New("see the comment at the top of the source")
 }

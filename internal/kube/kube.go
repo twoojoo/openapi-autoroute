@@ -32,6 +32,9 @@ import (
 
 const stateKey = "state.json"
 
+// maxState leaves some room in the 1 MiB a ConfigMap can hold.
+const maxState = 900 << 10
+
 var (
 	routes  = gwv1.SchemeGroupVersion.WithResource("httproutes")
 	filters = schema.GroupVersionResource{Group: route.FilterGroup, Version: "v1alpha1", Resource: "httproutefilters"}
@@ -40,9 +43,11 @@ var (
 type Cluster struct {
 	dyn       dynamic.Interface
 	core      kubernetes.Interface
-	namespace string // where the state lives
+	watcher   kubernetes.Interface // like core, for long requests; core when nil
+	namespace string               // where the state lives
 	instance  string
 	versions  map[string]string // resourceVersion of each state, for safe updates
+	watch     *watches
 }
 
 // Config uses the given kubeconfig, or the pod's service account when it
@@ -71,6 +76,7 @@ func New(cfg *rest.Config, namespace, instance string) (*Cluster, error) {
 	cfg = rest.CopyConfig(cfg)
 	cfg.UserAgent = route.ManagedBy
 	cfg.Timeout = 30 * time.Second
+	cfg.QPS, cfg.Burst = 50, 100 // the default would slow down a rollout
 	dyn, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -79,7 +85,12 @@ func New(cfg *rest.Config, namespace, instance string) (*Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Cluster{dyn: dyn, core: core, namespace: namespace, instance: instance, versions: map[string]string{}}, nil
+	cfg.Timeout = 0 // it would cut the watches too
+	watcher, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Cluster{dyn: dyn, core: core, watcher: watcher, namespace: namespace, instance: instance, versions: map[string]string{}, watch: newWatches()}, nil
 }
 
 func (c *Cluster) owned() labels.Set {
@@ -206,6 +217,13 @@ func (c *Cluster) SaveState(ctx context.Context, s state.Service) error {
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return err
+	}
+	if len(raw) > maxState && s.Versions != nil {
+		// Only useful if a version stops answering after a restart.
+		s.Versions = nil
+		if raw, err = json.Marshal(s); err != nil {
+			return err
+		}
 	}
 	l := maps.Clone(c.owned())
 	l[route.ServiceLabel] = s.Name

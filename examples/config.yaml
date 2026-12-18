@@ -6,7 +6,7 @@ defaults:
     - {name: public, namespace: gateways, sectionName: https}
   hostnames: [api.example.com]
   expose: marked
-  removal: {policy: delayed, after: 5m}
+  removal: {policy: drain}
   maxRemovalPercent: 50
   preflight: true
   settle: 5m

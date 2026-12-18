@@ -5,6 +5,7 @@ import (
 
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"github.com/twoojoo/openapi-autoroute/internal/config"
 	"github.com/twoojoo/openapi-autoroute/internal/state"
 )
 
@@ -61,3 +62,20 @@ func (m *ReadOnly) DeleteState(_ context.Context, name string) error {
 
 func (m *ReadOnly) Apply(context.Context, gwv1.HTTPRoute) error  { return nil }
 func (m *ReadOnly) Delete(context.Context, gwv1.HTTPRoute) error { return nil }
+
+func (m *ReadOnly) Pods(ctx context.Context, svc config.Service) (*Pods, error) {
+	if m.Cluster == nil {
+		return nil, ErrNoCluster
+	}
+	return m.Cluster.Pods(ctx, svc)
+}
+
+func (m *ReadOnly) EnsureService(context.Context, config.Service, PodVersion) (bool, error) {
+	return true, nil
+}
+func (m *ReadOnly) VersionServices(context.Context, string) ([]VersionService, error) {
+	return nil, nil
+}
+func (m *ReadOnly) DeleteService(context.Context, string, string) error { return nil }
+func (m *ReadOnly) OpenGate(context.Context, string, string) error      { return nil }
+func (m *ReadOnly) Tell(context.Context, string, string, string) error  { return nil }

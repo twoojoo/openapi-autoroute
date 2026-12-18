@@ -29,10 +29,13 @@ If the private path cannot be excluded exactly (it overlaps on several parameter
 shape, or the expression would exceed the 1024 characters Gateway API allows) the public operation
 is **not published**, and the reason is logged.
 
-A private operation that leaves the document keeps being excluded for the removal grace period:
-during a rollout the old pods still serve it.
+During a rollout the private paths of **every** running version are excluded, until its last pod is gone.
+A path that becomes private closes when the first pod that says so is ready. The controller normally
+reads the document before that, but only the [readiness gate](rollouts.md#the-readiness-gate)
+guarantees it.
 
-While old and new pods answer in turn, whatever restricts access applies at the first document that
+When versions are not visible, a private operation that leaves the document keeps being excluded for
+the removal grace period, because old pods may still serve it. While old and new pods answer in turn, whatever restricts access applies at the first document that
 says so. Whatever widens it waits for `settle`, and starts again if an old document shows up. Set it
 longer than your slowest rollout. Two cases do not wait: operations never seen before, and changes of
 the configuration.
@@ -66,6 +69,12 @@ The end-to-end test covers both on Envoy Gateway. Check them on any other gatewa
 - It only writes `HTTPRoute`s carrying its own labels, in the namespaces of the configured services,
   an Envoy Gateway `HTTPRouteFilter` next to each `denyPrefixes` route, and `ConfigMap`s and a `Lease`
   in its own namespace.
+- With `rollout.byVersion` (the default) it also reads pods, ReplicaSets and EndpointSlices, creates events, and
+  creates, changes and deletes `Service`s in the namespaces of the configured services. **Kubernetes roles
+  cannot limit this to the temporary Services**: the code refuses to touch those without its own labels,
+  but somebody who takes over the controller could redirect traffic inside those namespaces. Set it to
+  `false` for all services, and the chart does not grant these permissions.
+- With `rollout.readinessGate` it writes the status of pods in those namespaces.
 - The role lets it read the other `ConfigMap`s of its namespace: give it a namespace of its own.
 - Documents are limited to 20 MiB. Redirects to other hosts and external `$ref`s are refused.
 - Documents are downloaded without credentials. If yours must not be public, serve it only inside

@@ -10,6 +10,7 @@ config:
       namespace: shop
       port: 80
       spec: {path: /openapi.json}
+      rollout: {byVersion: false}   # its document changes without a release
       exclude:
         - /internal/**
       hostnames: [api.example.com, app.example.com]
