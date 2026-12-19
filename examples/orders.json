@@ -1,7 +1,8 @@
 {
   "openapi": "3.0.0",
+  "security": [{"bearerAuth": []}],
   "paths": {
-    "/orders": {"get": {"x-autoroute-expose": true}, "post": {}},
+    "/orders": {"get": {"x-autoroute-expose": true, "security": []}, "post": {}},
     "/orders/{id}": {"get": {"x-autoroute-expose": true}},
     "/orders/mine": {"get": {"x-autoroute-expose": true}},
     "/orders/export": {"get": {"x-autoroute-expose": false}},

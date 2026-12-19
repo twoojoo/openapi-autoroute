@@ -6,6 +6,8 @@
 //	probe check ADDR HOST FILE TIMEOUT    wait until public operations answer 200 and private ones 404
 //	probe load ADDR HOST FILE PREFIX TIME measure the latency of the public operations
 //	probe watch ADDR HOST KIND:PATH ...   send requests until SIGINT, then judge the answers
+//
+// With TOKEN set, requests carry it.
 package main
 
 import (
@@ -68,6 +70,13 @@ func run(a []string) error {
 		return watch(a[1], a[2], a[3:])
 	}
 	return errors.New("see the comment at the top of the source")
+}
+
+// authorize adds the token in TOKEN, if there is one.
+func authorize(r *http.Request) {
+	if t := os.Getenv("TOKEN"); t != "" {
+		r.Header.Set("Authorization", "Bearer "+t)
+	}
 }
 
 func ws(addr, host, path string, d time.Duration) error {
@@ -192,6 +201,7 @@ func send(addr, host, method, path string) (int, error) {
 		return 0, err
 	}
 	r.Host = host
+	authorize(r)
 	res, err := client.Do(r)
 	if err != nil {
 		return 0, err

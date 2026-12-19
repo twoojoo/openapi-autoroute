@@ -30,6 +30,12 @@ While old and new pods run side by side, a new endpoint goes only to new pods an
 old pods, until the last of them is gone. Endpoints that do not change notice nothing. Rollbacks and
 failed releases work the same way. See [docs/rollouts.md](docs/rollouts.md).
 
+## Authentication and rate limits
+
+On Envoy Gateway it can also enforce the standard `security` of your document (JWT, API keys, external
+authorization, OIDC, basic) and a rate limit per endpoint. An endpoint is never published before its
+policy is in force. See [docs/policies.md](docs/policies.md).
+
 ## Quick start
 
 1. Mark what is public, in the document your service serves:
@@ -44,8 +50,8 @@ failed releases work the same way. See [docs/rollouts.md](docs/rollouts.md).
    With NestJS: `@ApiExtension('x-autoroute-expose', true)`. With FastAPI:
    `@app.get("/orders/{id}", openapi_extra={"x-autoroute-expose": True})`.
 
-   It also works on a whole path, for all its methods. It is the only field of its kind: any other
-   `x-autoroute-*` is reported as a likely typing mistake.
+   It also works on a whole path, for all its methods. The others are `x-autoroute-auth` and
+   `x-autoroute-rate-limit`: any other `x-autoroute-*` is reported as a likely typing mistake.
 
 2. Write the configuration:
 
@@ -95,6 +101,7 @@ if it is broken the previous version stays in use. Unknown fields are errors.
 | `timeout` | `10s` | Limit for downloading a document |
 | `mode` | `enforce` | `observe` logs the changes and writes nothing |
 | `conflictCheck` | `true` | Warn when someone else's route already sends a whole prefix to the same service. Needs to list all `HTTPRoute`s |
+| `auth`, `rateLimits` | | Named [providers and limits](docs/policies.md#in-the-configuration). Envoy Gateway only |
 
 Under `defaults` or in a service:
 
@@ -113,6 +120,9 @@ Under `defaults` or in a service:
 | `timeouts.request` | gateway | Whole time a request may take, such as `120s`; `0s` is no limit. When not set the gateway decides: 15 seconds on Envoy Gateway 1.7, then a 504 |
 | `preflight` | `true` | Also route `OPTIONS` on public paths, for CORS |
 | `paramPatterns` | | What path parameters contain, by name: `{"*Id": uuid}`. Values: `uuid`, `integer`, `number`, `date`, `boolean`, `any` |
+| `auth` | off | `enabled`, and `schemes` to map the names of the document to providers |
+| `rateLimit` | | Profile for operations that do not choose one |
+| `cors` | | Let the gateway answer preflights instead of the service |
 
 Only in a service:
 
@@ -122,7 +132,8 @@ Only in a service:
 | `spec.path` or `spec.url` | Where the document is: a path on the service, or a full address |
 | `exclude` | Paths never published, whatever the document says: `/internal/**`, `/users/*/secrets` |
 | `denyPrefixes` | Answer 404 for everything under these prefixes that is not published, such as `[/api]`. Needed when another route catches the rest of the host, typically a frontend on `/`. Envoy Gateway only |
-| `extraPaths` | Paths that are not in the document, such as WebSockets: `{type: PathPrefix, value: /socket.io}`. Each can have its own `timeouts` |
+| `extraPaths` | Paths that are not in the document, such as WebSockets: `{type: PathPrefix, value: /socket.io}`. Each can have its own `timeouts` and `rateLimit`. With `auth.enabled`, `auth` is required: a provider or `none` |
+| `rules` | Authentication and limits by path that the document [cannot lift](docs/policies.md#rules) |
 
 A full example is in [examples/config.yaml](examples/config.yaml).
 
@@ -167,7 +178,7 @@ Read [docs/security.md](docs/security.md) for what this does and does not protec
 
 ## Limits
 
-- It routes; it does not authenticate. Your services still must.
+- It does not authenticate by itself: without [policies](docs/policies.md), your services still must.
 - Paths are published as they are in the document: no rewriting, and `servers` is ignored.
 - `HEAD` is routed only if documented.
 - Greedy parameters (`{path*}`) and external `$ref`s are skipped, and reported.
@@ -192,7 +203,7 @@ cut them.
 
 On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operations`,
 `autoroute_pending_removals`, `autoroute_settling_changes`, `autoroute_removals_held`, `autoroute_spec_up`,
-`autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`,
+`autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`, `autoroute_policies`, `autoroute_rejected_policies`,
 `autoroute_rolling_out`, `autoroute_pinned_endpoints`, `autoroute_gated_pods`, `autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
 `autoroute_last_cycle_timestamp_seconds`, `autoroute_cycle_duration_seconds`.
 
@@ -203,6 +214,7 @@ make test   # vet, unit and property tests
 make fuzz   # a minute of fuzzing
 make e2e    # throwaway k3s in Docker with Envoy Gateway
 make scale  # large documents: correctness, latency, memory
+make policies # authentication and rate limits on a real gateway
 make rollout # releases, failures and rollbacks under traffic
 ROUNDS=1600 go test -run RandomReleases ./internal/engine   # more random releases than usual
 ```

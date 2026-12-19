@@ -4,7 +4,7 @@
 // answer, a WebSocket gets its messages back, and PUT replaces the document.
 //
 // With VERSION set it behaves like a real service instead: 404 for what is not
-// in its document, 403 for what is private there, and always its version in a
+// in its document, 403 for what is private there or wants a token, and always its version in a
 // header, which tells its answers from those of the gateway. START delays the
 // start, BROKEN keeps it from getting ready. With IDP set it is the identity
 // provider instead.
@@ -104,7 +104,8 @@ func answer(d *spec.Document, r *http.Request) int {
 			continue
 		}
 		code, params = http.StatusForbidden, n
-		if o.Expose != nil && *o.Expose {
+		anonymous := o.Access == nil || len(o.Access.Any) == 0 || r.Header.Get("Authorization") != ""
+		if o.Expose != nil && *o.Expose && anonymous {
 			code = http.StatusOK
 		}
 	}

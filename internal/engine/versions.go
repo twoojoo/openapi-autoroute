@@ -423,11 +423,11 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 				fits := p.Anywhere || len(about[h].Versions) > 0 && !slices.ContainsFunc(about[h].Versions, func(id string) bool {
 					return byID[id].Phase == rollout.Active && !slices.Contains(p.Versions, id)
 				})
-				// Never under rules that ask less, or count less, than its own:
+				// Never under rules that ask less than its own, or do not count:
 				// better a short gap. And only if it is nowhere else, or two
 				// routes would hand each other their endpoints for ever.
 				was := about[h]
-				if somewhere || was.LimitID != group.LimitID || was.Policy() != id && !policy.Tighter(was.Auth, p.Policy.Auth) {
+				if somewhere || was.LimitID == "" && group.LimitID != "" || was.Policy() != id && !policy.Tighter(was.Auth, p.Policy.Auth) {
 					continue
 				}
 				if !fits || !methods[h][p.Method] || !shapes[h][expose.Shape(p.Template)] {

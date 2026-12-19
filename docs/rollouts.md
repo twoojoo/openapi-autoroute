@@ -21,6 +21,8 @@ so a rollback is a rollout like any other.
 | Removed, `delayed` or `manual` | old pods | old pods | all pods until it expires or you confirm |
 | Public, now private | old pods | closed | closed |
 | Private, now public | closed | new pods | all pods |
+| Authentication gets stricter | as before | new rules, for all pods | new rules |
+| Authentication gets looser, or just different | as before | as before | new rules |
 | New private path under a public parameter | carved out | carved out | carved out |
 | Parameter with a wider format | old format | old format to all pods, the rest to new ones | new format |
 

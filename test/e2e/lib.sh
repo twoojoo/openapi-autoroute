@@ -3,7 +3,14 @@
 K3S=${K3S:-rancher/k3s:v1.34.1-k3s1}
 EG=${EG:-v1.7.0}
 NODE=${NODE:-openapi-autoroute-e2e}
-[ -n "${EG_ARGS+x}" ] || EG_ARGS=()
+EG_ARGS=()
+if [ -n "${LIMITS:-}" ]; then # rate limits need Redis
+  REDIS=redis:7-alpine IMAGES=redis:7-alpine
+  docker image inspect $REDIS >/dev/null 2>&1 || docker pull -q $REDIS >/dev/null
+  # By default the timeout is 20ms, after which a request is not counted.
+  EG_ARGS=(--set config.envoyGateway.rateLimit.backend.type=Redis --set config.envoyGateway.rateLimit.timeout=1s
+    --set config.envoyGateway.rateLimit.backend.redis.url=redis.shop.svc:6379)
+fi
 DEV=$PWD/.dev; mkdir -p "$DEV"
 export KUBECONFIG=$DEV/$NODE.kubeconfig
 IMG=openapi-autoroute:e2e APP=openapi-autoroute-app:e2e
@@ -66,3 +73,44 @@ install() { helm upgrade --install oa charts/openapi-autoroute -n autoroute --cr
   --set image.repository=${IMG%:*},image.tag=${IMG#*:},podAnnotations.t="t$RANDOM" -f test/e2e/values.yaml "$@" --wait --timeout 2m >/dev/null; }
 log() { kubectl -n autoroute logs deploy/oa-openapi-autoroute "$@"; }
 cli() { go run ./cmd/openapi-autoroute "$@"; }
+backing() { # an identity provider, and Redis with LIMITS. Sets IDP, its port
+  { [ -z "${LIMITS:-}" ] || cat <<Y
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: shop}
+spec:
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec: {containers: [{name: redis, image: $REDIS, imagePullPolicy: IfNotPresent, ports: [{containerPort: 6379}]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: shop}
+spec: {selector: {app: redis}, ports: [{port: 6379}]}
+---
+Y
+    cat <<Y
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: idp, namespace: shop}
+spec:
+  selector: {matchLabels: {app: idp}}
+  template:
+    metadata: {labels: {app: idp}}
+    spec: {containers: [{name: app, image: "$APP", imagePullPolicy: IfNotPresent, env: [{name: IDP, value: "1"}], ports: [{containerPort: 8080}], readinessProbe: {httpGet: {path: /ready, port: 8080}, periodSeconds: 1}}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: idp, namespace: shop}
+spec: {type: NodePort, selector: {app: idp}, ports: [{port: 80, targetPort: 8080}]}
+Y
+  } | kubectl apply -f - >/dev/null
+  kubectl -n shop rollout status deploy/idp --timeout=2m >/dev/null
+  if [ -n "${LIMITS:-}" ]; then
+    kubectl -n shop rollout status deploy/redis --timeout=2m >/dev/null
+    kubectl -n envoy-gateway-system rollout status deploy/envoy-ratelimit --timeout=3m >/dev/null
+  fi
+  IDP=$(kubectl -n shop get svc idp -o jsonpath='{.spec.ports[0].nodePort}')
+}
+token() { curl -fs --retry 20 --retry-connrefused --retry-delay 1 "http://$IP:$IDP/token?iss=https://id.example.com&aud=shop&$1"; }

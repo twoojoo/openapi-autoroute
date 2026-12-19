@@ -1,6 +1,16 @@
 interval: 30s
 mode: enforce
 
+# Who may call, and how often: docs/policies.md. Envoy Gateway only.
+auth:
+  oauth:
+    jwt:
+      issuer: https://id.example.com
+      audiences: [shop]
+      jwks: {uri: https://id.example.com/jwks, cache: 1h}
+rateLimits:
+  standard: {requests: 100, per: minute, by: user}
+
 defaults:
   parentRefs:
     - {name: public, namespace: gateways, sectionName: https}
@@ -23,11 +33,15 @@ services:
     # need every private name under /orders carved out.
     paramPatterns: {"*Id": uuid}
     extraPaths:
-      - {type: PathPrefix, value: /socket.io}
-      - {type: PathPrefix, value: /events, timeouts: {request: 0s}}
+      - {type: PathPrefix, value: /socket.io, auth: oauth, rateLimit: none}
+      - {type: PathPrefix, value: /events, auth: none, rateLimit: none, timeouts: {request: 0s}}
     timeouts: {request: 60s}
     # 404 for the rest, also if a frontend answers on / of the same host
     denyPrefixes: [/orders, /internal]
+    auth: {enabled: true, schemes: {bearerAuth: oauth}}
+    rateLimit: standard
+    rules:
+      - {path: /orders/admin/**, auth: oauth, scopes: [admin]}
 
   - name: catalog
     namespace: shop

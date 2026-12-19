@@ -12,16 +12,17 @@ NODE=${NODE:-openapi-autoroute-rollout}
 go build -o "$DEV/probe" ./test/e2e/probe
 LOGS=$DEV/rollout; rm -rf "$LOGS"; mkdir -p "$LOGS"
 
-PLAIN="normal revoke failed overlap undone socket absent"
-GATED="strict held crash"
+PLAIN="normal revoke failed overlap undone socket absent unlock"
+GATED="strict held crash lock"
 REPLICAS=4
 
-# document PATH...: "-" in front means private
+# document PATH...: "-" in front means private, "+" that it wants a token
 document() {
-  local out='' p x
+  local out='' p x a
   for p in "$@"; do
+    a='[]'; [ "${p#+}" = "$p" ] || { a='[{"oauth":[]}]'; p=${p#+}; }
     x=true; [ "${p#-}" = "$p" ] || { x=false; p=${p#-}; }
-    out+="${out:+,}\"$p\":{\"get\":{\"x-autoroute-expose\":$x}}"
+    out+="${out:+,}\"$p\":{\"get\":{\"x-autoroute-expose\":$x,\"security\":$a}}"
   done
   printf '{"openapi":"3.0.0","paths":{%s}}' "$out"
 }
@@ -84,15 +85,20 @@ collect() {
 JOBS=()
 
 step "the services"
-for s in $PLAIN $GATED; do release "$s" v1 "" /same /items/'{id}' /old /revoked & done; wait $(jobs -p) || true
+for s in $PLAIN $GATED; do
+  extra=(); [ "$s" = lock ] && extra=(/guarded); [ "$s" = unlock ] && extra=(+/guarded)
+  release "$s" v1 "" /same /items/'{id}' /old /revoked "${extra[@]}" &
+done; backing; wait $(jobs -p) || true
+ALICE=$(token sub=alice)
 {
   echo 'config:'
   echo '  interval: 30s'
   echo '  defaults: {parentRefs: [{name: public, namespace: gateways}], maxRemovalPercent: 100}'
+  echo '  auth: {oauth: {jwt: {issuer: "https://id.example.com", audiences: [shop], jwks: {uri: "http://idp.shop.svc/jwks"}}}}'
   echo '  services:'
   for s in $PLAIN $GATED; do
     g=false; case " $GATED " in *" $s "*) g=true;; esac
-    echo "    - {name: $s, namespace: shop, port: 80, hostnames: [$s.example.com], spec: {path: /openapi.json}, rollout: {readinessGate: $g}, extraPaths: [{type: PathPrefix, value: /live, timeouts: {request: 0s}}]}"
+    echo "    - {name: $s, namespace: shop, port: 80, hostnames: [$s.example.com], spec: {path: /openapi.json}, rollout: {readinessGate: $g}, $(case $s in lock|unlock) echo 'auth: {enabled: true}';; *) echo 'extraPaths: [{type: PathPrefix, value: /live, timeouts: {request: 0s}}]';; esac)}"
   done
 } > "$DEV/rollout-values.yaml"
 controller() { # HELM ARGUMENTS
@@ -121,6 +127,19 @@ s_revoke() { # without the gate this is measured (~), not guaranteed
 s_strict() { # with the gate nothing private ever answers
   watch_ strict always:/same always:/items/7 opens:/new closes:/old closes:/revoked
   release strict v2 "" "${V2[@]}" -/revoked; done_ strict; gone strict; judge strict $WATCH
+}
+# The service answers 403 when its own document wants a token and none came.
+s_lock() { # open, then not: with a token nothing changes, without it closes
+  TOKEN=$ALICE watch_ lock always:/same always:/guarded; local with=$WATCH
+  "$DEV/probe" watch "$IP:$PORT" lock.example.com always:/same closes:/guarded >"$LOGS/lock-anonymous.txt" 2>&1 & local without=$!; sleep 1
+  release lock v2 "" "${V2[@]}" /revoked +/guarded; done_ lock; gone lock
+  judge lock "$with"; judge lock-anonymous $without
+}
+s_unlock() { # the other way round: open only when no pod counts on the gateway
+  TOKEN=$ALICE watch_ unlock always:/same always:/guarded; local with=$WATCH
+  "$DEV/probe" watch "$IP:$PORT" unlock.example.com always:/same opens:/guarded >"$LOGS/unlock-anonymous.txt" 2>&1 & local without=$!; sleep 1
+  release unlock v2 "" "${V2[@]}" /revoked /guarded; done_ unlock; gone unlock; sleep 5
+  judge unlock "$with"; judge unlock-anonymous $without
 }
 s_failed() { # never ready, then undone
   watch_ failed always:/same always:/items/7 always:/old always:/revoked never:/new
@@ -152,7 +171,7 @@ step "releases with the controller running"
 # Kept in .dev/rollout: the cluster soon forgets them.
 log -f >"$LOGS/controller.log" 2>&1 & STREAMS=$!
 kubectl -n envoy-gateway-system logs -f -c envoy -l gateway.envoyproxy.io/owning-gateway-name=public --tail=1 >"$LOGS/envoy.log" 2>&1 & STREAMS+=" $!"
-for s in ${ONLY:-normal revoke strict failed undone overlap socket}; do [ "$s" = crash ] || scenario "$s"; done; collect
+for s in ${ONLY:-normal revoke strict failed undone overlap socket lock unlock}; do [ "$s" = crash ] || scenario "$s"; done; collect
 kill $STREAMS 2>/dev/null || true
 kubectl get --raw "/api/v1/namespaces/autoroute/pods/$(kubectl -n autoroute get pod -l app.kubernetes.io/instance=oa -o jsonpath='{.items[0].metadata.name}'):8080/proxy/metrics" \
   | awk '/^autoroute_cycle_duration_seconds_(bucket|sum|count)/ {printf "%s ", $0} END {print ""}' | sed 's/autoroute_cycle_duration_seconds_//g' || true

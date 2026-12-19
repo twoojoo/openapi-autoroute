@@ -62,6 +62,7 @@ func watch(addr, host string, args []string) error {
 				}
 				r, _ := http.NewRequest("GET", "http://"+addr+path, nil)
 				r.Host = host
+				authorize(r)
 				res, err := c.Do(r)
 				x := answer{at: time.Since(begin), err: err}
 				if err == nil {
@@ -107,7 +108,7 @@ func judge(kind, path string, all []answer) error {
 			bad = append(bad, fmt.Sprintf("%.1fs %s", x.at.Seconds(), state))
 		case x.code == 200:
 			state = "200-from-" + x.version
-		case x.code != 404:
+		case x.code != 404 && x.code != 401:
 			state = fmt.Sprint(x.code)
 			// The last pod of a version can go a moment before its route, and a
 			// new route can arrive a moment before its pods.

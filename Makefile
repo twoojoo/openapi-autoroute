@@ -1,6 +1,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 
-.PHONY: build test fuzz chart e2e scale rollout image
+.PHONY: build test fuzz chart e2e policies scale rollout image
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X main.version=$(VERSION)' -o openapi-autoroute ./cmd/openapi-autoroute
@@ -29,6 +29,10 @@ scale:
 
 image:
 	docker build --build-arg VERSION=$(VERSION) -t openapi-autoroute:$(VERSION) .
+
+# Authentication and rate limits. EG=v1.10.1 for another Envoy Gateway.
+policies:
+	test/e2e/policies.sh
 
 # Releases under traffic.
 rollout:

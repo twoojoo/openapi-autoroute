@@ -1,7 +1,8 @@
 # Security model
 
 openapi-autoroute decides which paths of your services the gateway forwards. It reduces what is
-reachable; it is not an access control system.
+reachable. On Envoy Gateway it can also ask who is calling, with the [policies](policies.md) your
+documents and configuration describe.
 
 ## Who can make something public
 
@@ -40,6 +41,9 @@ says so. Whatever widens it waits for `settle`, and starts again if an old docum
 longer than your slowest rollout. Two cases do not wait: operations never seen before, and changes of
 the configuration.
 
+The same goes for endpoints with different authentication: an open `/orders/{id}` does not match
+`/orders/Export` when `/orders/export` wants a token. `rules` are fenced in the same way.
+
 ## What it cannot know
 
 - **Endpoints missing from the document.** If `/orders/debug` exists but is not documented, a public
@@ -75,6 +79,8 @@ The end-to-end test covers both on Envoy Gateway. Check them on any other gatewa
   but somebody who takes over the controller could redirect traffic inside those namespaces. Set it to
   `false` for all services, and the chart does not grant these permissions.
 - With `rollout.readinessGate` it writes the status of pods in those namespaces.
+- With `auth`, `cors` or `rateLimits` it writes `SecurityPolicy` and `BackendTrafficPolicy` objects in those
+  namespaces. It never reads Secrets. Kubernetes roles cannot limit this to its own objects either.
 - The role lets it read the other `ConfigMap`s of its namespace: give it a namespace of its own.
 - Documents are limited to 20 MiB. Redirects to other hosts and external `$ref`s are refused.
 - Documents are downloaded without credentials. If yours must not be public, serve it only inside

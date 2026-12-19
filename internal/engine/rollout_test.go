@@ -61,6 +61,7 @@ type sim struct {
 	armed  map[string]route.Object      // policies the gateway has taken in
 	refuse string                       // the kind of policy it does not accept
 	winner string                       // the route hit chose
+	hasty  [][2]string                  // deleted too early: route and endpoint
 	whole  string                       // the document, when versions are not visible
 }
 
@@ -95,7 +96,7 @@ func (s *sim) Delete(ctx context.Context, r gwv1.HTTPRoute) error {
 	for _, h := range route.Holds(s.taken[k]) {
 		for other, o := range s.taken {
 			if other != k && slices.Contains(route.Holds(o), h) && slices.Contains(route.Holds(s.routes[other]), h) {
-				s.t.Fatalf("%s deleted while requests for %s still use it", k, h)
+				s.hasty = append(s.hasty, [2]string{k, h}) // unless the other goes too
 			}
 		}
 	}
@@ -292,6 +293,14 @@ func (s *sim) cycle() Result {
 	if err != nil || rs[0].Err != nil && s.blind == nil {
 		s.t.Fatal(err, rs)
 	}
+	for _, x := range s.hasty {
+		for _, r := range s.routes {
+			if slices.Contains(route.Holds(r), x[1]) {
+				s.t.Fatalf("%s deleted while requests for %s still use it", x[0], x[1])
+			}
+		}
+	}
+	s.hasty = nil
 	s.last = rs[0]
 	return rs[0]
 }
