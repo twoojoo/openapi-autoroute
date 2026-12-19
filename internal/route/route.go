@@ -44,6 +44,7 @@ type content struct {
 	AuthID   string   `json:"authID,omitempty"`
 	LimitID  string   `json:"limitID,omitempty"`
 	Auth     string   `json:"auth,omitempty"`
+	Counter  string   `json:"counter,omitempty"`
 	// Templates are path shapes: renaming a parameter moves nothing.
 	Templates []string   `json:"templates"`
 	Ops       []state.Op `json:"ops,omitempty"`
@@ -132,7 +133,7 @@ func Build(svc config.Service, instance string, g Group, eps []expose.Endpoint, 
 	}
 	var out []gwv1.HTTPRoute
 	for n, ts := range byShard {
-		c := content{Versions: g.Versions, AuthID: g.AuthID, LimitID: g.LimitID, Auth: g.Auth, Templates: ts}
+		c := content{Versions: g.Versions, AuthID: g.AuthID, LimitID: g.LimitID, Auth: g.Auth, Counter: g.Counter, Templates: ts}
 		var placed []expose.Endpoint
 		for _, t := range ts {
 			placed = append(placed, units[t]...)

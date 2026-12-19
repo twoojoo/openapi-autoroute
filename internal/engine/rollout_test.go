@@ -794,7 +794,7 @@ func randomReleases(t *testing.T, first, step int, policies bool) {
 				if by[q] != same {
 					before[q], by[q] = false, same
 				}
-				if policies && s.unsettled(same) {
+				if policies && strings.Contains(same, "{") && s.unsettled(same) {
 					before[q] = false // rules and expression may change at once
 				}
 				if public && before[q] && !routed {

@@ -8,6 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 NODE=${NODE:-openapi-autoroute-rollout}
+LIMITS=1
 . test/e2e/lib.sh
 go build -o "$DEV/probe" ./test/e2e/probe
 LOGS=$DEV/rollout; rm -rf "$LOGS"; mkdir -p "$LOGS"
@@ -95,10 +96,11 @@ ALICE=$(token sub=alice)
   echo '  interval: 30s'
   echo '  defaults: {parentRefs: [{name: public, namespace: gateways}], maxRemovalPercent: 100}'
   echo '  auth: {oauth: {jwt: {issuer: "https://id.example.com", audiences: [shop], jwks: {uri: "http://idp.shop.svc/jwks"}}}}'
+  echo '  rateLimits: {daily: {requests: 1000000, per: day, by: user}}'
   echo '  services:'
   for s in $PLAIN $GATED; do
     g=false; case " $GATED " in *" $s "*) g=true;; esac
-    echo "    - {name: $s, namespace: shop, port: 80, hostnames: [$s.example.com], spec: {path: /openapi.json}, rollout: {readinessGate: $g}, $(case $s in lock|unlock) echo 'auth: {enabled: true}';; *) echo 'extraPaths: [{type: PathPrefix, value: /live, timeouts: {request: 0s}}]';; esac)}"
+    echo "    - {name: $s, namespace: shop, port: 80, hostnames: [$s.example.com], spec: {path: /openapi.json}, rollout: {readinessGate: $g}, $(case $s in lock|unlock) echo 'auth: {enabled: true}, rateLimit: daily';; *) echo 'extraPaths: [{type: PathPrefix, value: /live, timeouts: {request: 0s}}]';; esac)}"
   done
 } > "$DEV/rollout-values.yaml"
 controller() { # HELM ARGUMENTS
@@ -130,7 +132,7 @@ s_strict() { # with the gate nothing private ever answers
 }
 # The service answers 403 when its own document wants a token and none came.
 s_lock() { # open, then not: with a token nothing changes, without it closes
-  TOKEN=$ALICE watch_ lock always:/same always:/guarded; local with=$WATCH
+  TOKEN=$ALICE watch_ lock always:/same locks:/guarded; local with=$WATCH
   "$DEV/probe" watch "$IP:$PORT" lock.example.com always:/same closes:/guarded >"$LOGS/lock-anonymous.txt" 2>&1 & local without=$!; sleep 1
   release lock v2 "" "${V2[@]}" /revoked +/guarded; done_ lock; gone lock
   judge lock "$with"; judge lock-anonymous $without
@@ -171,7 +173,11 @@ step "releases with the controller running"
 # Kept in .dev/rollout: the cluster soon forgets them.
 log -f >"$LOGS/controller.log" 2>&1 & STREAMS=$!
 kubectl -n envoy-gateway-system logs -f -c envoy -l gateway.envoyproxy.io/owning-gateway-name=public --tail=1 >"$LOGS/envoy.log" 2>&1 & STREAMS+=" $!"
-for s in ${ONLY:-normal revoke strict failed undone overlap socket lock unlock}; do [ "$s" = crash ] || scenario "$s"; done; collect
+# In two waves: nine releases at once keep a small machine so busy that what is
+# measured is the machine.
+for wave in "normal revoke strict failed undone overlap socket" "lock unlock"; do
+  for s in $wave; do [[ " ${ONLY:-$wave} " != *" $s "* ]] || scenario "$s"; done; collect
+done
 kill $STREAMS 2>/dev/null || true
 kubectl get --raw "/api/v1/namespaces/autoroute/pods/$(kubectl -n autoroute get pod -l app.kubernetes.io/instance=oa -o jsonpath='{.items[0].metadata.name}'):8080/proxy/metrics" \
   | awk '/^autoroute_cycle_duration_seconds_(bucket|sum|count)/ {printf "%s ", $0} END {print ""}' | sed 's/autoroute_cycle_duration_seconds_//g' || true

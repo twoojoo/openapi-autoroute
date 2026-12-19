@@ -196,6 +196,15 @@ prefix route to the same service:
 | 1000 | 8 | 3 s | 1.3 → 1.8 ms | 60 MiB |
 | 3000 | 21 | 16 s | 1.3 → 3.3 ms | 129 MiB |
 
+With a token and a rate limit on every operation (`POLICIES=1`), Redis on the same laptop:
+
+| Operations | Counters | Routes | Change live after | Median latency | Envoy memory |
+|---|---|---|---|---|---|
+| 300 | per minute | 3 | 2 s | 0.8 → 3.6 ms | 36 MiB |
+| 1000 | per minute | 9 | 7 s | 0.9 → 3.9 ms | 85 MiB |
+| 300 | per day | 128 | 8 s | 1.2 → 3.2 ms | 95 MiB |
+| 1000 | per day | 425 | 28 s | 1.7 → 4.8 ms | 196 MiB |
+
 With `interval: 2s`; add yours. Open WebSockets survive route changes, and a request timeout does not
 cut them.
 
@@ -203,8 +212,8 @@ cut them.
 
 On `:8080/metrics`, by service: `autoroute_endpoints`, `autoroute_skipped_operations`,
 `autoroute_pending_removals`, `autoroute_settling_changes`, `autoroute_removals_held`, `autoroute_spec_up`,
-`autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`, `autoroute_policies`, `autoroute_rejected_policies`,
-`autoroute_rolling_out`, `autoroute_pinned_endpoints`, `autoroute_gated_pods`, `autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
+`autoroute_spec_last_success_timestamp_seconds`, `autoroute_rejected_routes`,
+`autoroute_policies`, `autoroute_rejected_policies`, `autoroute_rolling_out`, `autoroute_pinned_endpoints`, `autoroute_gated_pods`, `autoroute_errors_total`, `autoroute_changes_total`. Global: `autoroute_config_up`,
 `autoroute_last_cycle_timestamp_seconds`, `autoroute_cycle_duration_seconds`.
 
 ## Development

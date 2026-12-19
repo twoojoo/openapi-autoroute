@@ -110,29 +110,68 @@ func TestUndeclaredIsNotPublished(t *testing.T) {
 	}
 }
 
-func TestStableCountersKeepTheirPolicy(t *testing.T) {
+func TestLastingCountersKeepTheirRoute(t *testing.T) {
 	s := guarded(t, levels[1], "rateLimit: daily")
 	s.start("v1", 1)
-	name := func() string {
-		for _, o := range s.objects {
-			if o.Kind == route.TrafficKind {
-				return o.Name
-			}
-		}
-		return ""
-	}
-	before := name()
+	s.wants(t, "/a", "jwt oauth")
+	before := s.winner
 	s.versions["v2"] = set("/a /b")
-	s.auths["v2"] = map[string]string{"/a": levels[2], "/b": levels[0]}
+	s.auths["v2"] = map[string]string{"/a": levels[2], "/b": levels[2]}
 	s.target, s.pods = "v2", nil
 	s.start("v2", 1)
 	s.wants(t, "/a", "jwt oauth(read)")
-	found := false
-	for _, o := range s.objects {
-		found = found || o.Name == before
+	if s.winner != before {
+		t.Errorf("%s became %s", before, s.winner)
 	}
-	if before == "" || !found {
-		t.Errorf("%s is gone: %v", before, sortedKeys(s.objects))
+	if s.wants(t, "/b", "jwt oauth(read)"); s.winner == before {
+		t.Error("two endpoints share a counter")
+	}
+	s.pass(30 * time.Second)
+	if len(s.objects) != 2 {
+		t.Errorf("policies for two endpoints with the same profile: %v", sortedKeys(s.objects))
+	}
+	// A refused rule that asks for more closes the route it was to change.
+	s.refuse = route.SecurityKind
+	s.auths["v3"], s.versions["v3"] = map[string]string{"/a": levels[3], "/b": levels[2]}, s.versions["v2"]
+	s.target, s.pods = "v3", nil
+	s.start("v3", 1)
+	s.closed(t, "/a")
+}
+
+// While its fixed route gets other policies, an endpoint stays where it is.
+// How long the new pod takes matters: the fixed route is emptied first, and
+// deleted some seconds later.
+func TestLastingCountersLeaveNoGap(t *testing.T) {
+	for _, wait := range []int{1, 2, 4, 8, 12, 24} {
+		for from := range levels {
+			for to := range levels {
+				s := guarded(t, levels[from], "rateLimit: daily")
+				s.versions["v2"] = set("/a")
+				s.auths["v2"] = map[string]string{"/a": levels[to]}
+				s.start("v1", 1)
+				s.pass(10 * time.Second)
+				step := func(n int, when string) {
+					for range n {
+						s.pass(tick)
+						if s.hit("/a"); s.winner == "" {
+							t.Fatalf("%s to %s, ready after %d, %s: not published", levels[from], levels[to], wait, when)
+						}
+					}
+				}
+				old := s.pods[0]
+				s.target = "v2"
+				p := s.add("v2")
+				p.running = true
+				step(wait, "running")
+				p.ready = true
+				step(20, "ready")
+				old.deleting, old.ready = true, false
+				step(20, "leaving")
+				s.pods = []*pod{p}
+				step(40, "gone")
+				s.wants(t, "/a", policy.DecodeAuth(s.declared("v2", "/a")).Names())
+			}
+		}
 	}
 }
 

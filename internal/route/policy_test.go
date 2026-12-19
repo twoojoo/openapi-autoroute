@@ -107,6 +107,14 @@ func TestTrafficPolicies(t *testing.T) {
 	if q.Limit == r.Limit || limitID(q) != limitID(r) {
 		t.Error("a shared limit was renamed")
 	}
+	// A lasting counter is named after the route: whatever changes, it stays.
+	r = p
+	r.Counter = "GET /x"
+	s := r
+	s.Auth, s.Limit = "", strings.Replace(p.Limit, "100", "101", 1)
+	if a, b := GroupOf(nil, r), GroupOf(nil, s); a.base("a") != b.base("a") || a.Policy() == b.Policy() {
+		t.Error("a lasting counter starts again")
+	}
 	r = p
 	r.Limit = strings.Replace(p.Limit, "100", "101", 1)
 	if limitID(p) == limitID(r) {

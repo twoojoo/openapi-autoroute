@@ -30,16 +30,31 @@ type Group struct {
 	AuthID, LimitID string
 	// Auth is what callers need, as in expose.Policy.
 	Auth string
+	// Counter is set for the route of one endpoint whose counters must last.
+	// Envoy Gateway names them after the route, so its name never changes and
+	// its policies do, in place. A shared policy for each endpoint would do
+	// too, but every one of those slows down every request.
+	Counter string
 }
 
 func GroupOf(versions []string, p expose.Policy) Group {
-	return Group{Versions: versions, AuthID: authID(p), LimitID: limitID(p), Auth: p.Auth}
+	g := ParkOf(p)
+	g.Versions = versions
+	if len(versions) == 0 && p.Counter != "" {
+		g.Counter = policy.Hash(p.Counter)
+	}
+	return g
+}
+
+// ParkOf is the group of the route that shows policies to the gateway.
+func ParkOf(p expose.Policy) Group {
+	return Group{AuthID: authID(p), LimitID: limitID(p), Auth: p.Auth}
 }
 
 // LiveGroup is the group a route was built for.
 func LiveGroup(r gwv1.HTTPRoute) Group {
 	c := read(r)
-	return Group{Versions: c.Versions, AuthID: c.AuthID, LimitID: c.LimitID, Auth: c.Auth}
+	return Group{Versions: c.Versions, AuthID: c.AuthID, LimitID: c.LimitID, Auth: c.Auth, Counter: c.Counter}
 }
 
 // Policy identifies the policies of the group, empty for none.
@@ -52,6 +67,9 @@ func (g Group) Policy() string {
 
 // Key identifies the group within its service.
 func (g Group) Key() string {
+	if g.Counter != "" {
+		return "#" + g.Counter
+	}
 	k := strings.Join(g.Versions, "+")
 	if p := g.Policy(); p != "" {
 		k += "|" + p
@@ -61,6 +79,9 @@ func (g Group) Key() string {
 
 func (g Group) base(service string) string {
 	n := baseName(service, g.Versions)
+	if g.Counter != "" {
+		return n + "-c" + g.Counter
+	}
 	if p := g.Policy(); p != "" {
 		n += "-p" + hash(p)
 	}
@@ -87,15 +108,15 @@ func authID(p expose.Policy) string {
 	return policy.Hash(p.Auth, p.CORS)
 }
 
-// limitID stays the same when counters have to survive, and the policy is
-// then edited in place.
+// limitID stays the same for shared counters, which are named after the
+// policy: it is then edited in place.
 func limitID(p expose.Policy) string {
 	if p.Limit == "" {
 		return ""
 	}
 	user := policy.DecodeAuth(p.Auth).User()
-	if l := policy.DecodeLimit(p.Limit); l.Shared || p.Counter != "" {
-		return policy.Hash("fixed", l.Profile, p.Counter, user)
+	if l := policy.DecodeLimit(p.Limit); l.Shared {
+		return policy.Hash("fixed", l.Profile, user)
 	}
 	return policy.Hash(p.Limit, user)
 }
@@ -373,7 +394,7 @@ func traffic(p expose.Policy) object {
 					who["sourceCIDR"] = object{"type": "Distinct", "value": cidr}
 				}
 				one := object{"limit": object{"requests": r.Requests, "unit": strings.ToUpper(r.Per[:1]) + r.Per[1:]},
-					"shared": l.Shared || p.Counter != ""}
+					"shared": l.Shared}
 				if len(who) > 0 {
 					one["clientSelectors"] = []object{who}
 				}

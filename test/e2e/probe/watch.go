@@ -30,6 +30,8 @@ const (
 // watch sends steady traffic during a rollout. Each path has a kind:
 //
 //	always   every answer is 200
+//	locks    the same for a caller with a token, while the path starts to want
+//	         one: Envoy may answer 403 for less than half a second
 //	opens    closed, then 200 for good
 //	closes   200, then closed for good
 //	never    never answered by the service
@@ -110,6 +112,11 @@ func judge(kind, path string, all []answer) error {
 			state = "200-from-" + x.version
 		case x.code != 404 && x.code != 401:
 			state = fmt.Sprint(x.code)
+			if kind == "locks" && x.code == 403 && gaps < edge/2 {
+				gaps++
+				count[state]++
+				continue
+			}
 			// The last pod of a version can go a moment before its route, and a
 			// new route can arrive a moment before its pods.
 			if gaps++; kind == "opens" && seen != "open" || gaps <= 5 && kind == "opens" || gaps <= edge && kind == "closes" {
@@ -127,7 +134,7 @@ func judge(kind, path string, all []answer) error {
 		if s != seen {
 			seen = s
 			flips++
-			want := map[string][]string{"always": {"open"}, "opens": {"closed", "open"}, "closes": {"open", "closed"}, "never": {"closed"}}[kind]
+			want := map[string][]string{"always": {"open"}, "locks": {"open"}, "opens": {"closed", "open"}, "closes": {"open", "closed"}, "never": {"closed"}}[kind]
 			if flips > len(want) || want[flips-1] != s {
 				bad = append(bad, fmt.Sprintf("%.1fs %s: unexpectedly %s", x.at.Seconds(), state, s))
 			}

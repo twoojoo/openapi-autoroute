@@ -97,9 +97,11 @@ authentication are not counted.
 
 - `scope: endpoint` (default): each endpoint has its counters. `shared`: one set for all endpoints
   of the service with that profile.
-- `stable`: counters survive changes of the routes and releases. On by itself for `hour` and longer,
-  because it costs one route and one policy per endpoint. Otherwise counters start again when the route
-  of an endpoint changes.
+- `stable`: counters survive changes of the routes and releases. On by itself only for `hour` and longer,
+  because it costs one route per endpoint: 420 of them take about 30 seconds to go live. Otherwise counters
+  start again when the route of an endpoint changes. One exception: while a release that adds an
+  endpoint, or changes who may call it, has old and new pods side by side, that endpoint can be counted apart. A
+  caller may then get up to the whole limit once more.
 - `by: user` needs a provider that tells who is calling. An anonymous endpoint cannot ask for it. When
   it only inherits the profile from `rateLimit`, it is counted by address.
 
@@ -156,6 +158,8 @@ sent by the caller gets through. API keys are removed from the request unless `f
 - Stricter authentication applies with the first ready pod that asks for it. Looser or different
   authentication waits until the old pods are gone, because they count on the gateway. When versions are not
   visible it waits for `settle`.
+- When an endpoint with `jwt` is published or moves to another route, the gateway may answer 403 to valid tokens for a
+  moment, up to 0.2 s in our tests: Envoy can receive a route just before the settings for its tokens. Nothing is open meanwhile.
 - Changes of limits apply at once.
 - **Deleting a policy by hand opens its routes** until the controller writes it again: in our tests less
   than half a second, but as long as it takes if the controller is stopped. Do not give people permission to delete them.

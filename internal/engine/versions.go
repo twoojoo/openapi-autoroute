@@ -393,16 +393,26 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 		}
 		group := route.GroupOf(p.Versions, p.Policy)
 		g, id := group.Key(), group.Policy()
-		about[g] = group
 		policies := arm.ready(ctx, p.Policy)
 		if !policies.ready {
 			r.arming = true
-			all := route.GroupOf(nil, p.Policy)
-			parked[all.Key()] = all
+			park := route.ParkOf(p.Policy)
+			parked[park.Key()] = park
+		}
+		// The route of a lasting counter gets other policies in place. Until
+		// they are ready it keeps those it has.
+		stricter := func(was string) bool { // nobody may stay in by the old rules for good
+			return policies.refused != "" && was != p.Policy.Auth && policy.Tighter(p.Policy.Auth, was)
+		}
+		_, there := at[g][k]
+		if now, exists := about[g]; !exists || now.Policy() == id || policies.ready {
+			about[g] = group
+		} else {
+			there = there && !stricter(now.Auth)
 		}
 		// Where it already is it stays: addresses are known from another
 		// watch, which may be ahead of the pods.
-		if _, there := at[g][k]; policies.ready && available(g) || there {
+		if policies.ready && available(g) || there {
 			put(g, p.Endpoint)
 			if at[g][k] {
 				continue
@@ -414,8 +424,8 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 			if h == g {
 				continue
 			}
-			if was := about[h].Auth; policies.refused != "" && was != p.Policy.Auth && policy.Tighter(p.Policy.Auth, was) {
-				continue // nobody may stay in by the old rules for good
+			if stricter(about[h].Auth) {
+				continue
 			}
 			if _, there := at[h][k]; !there {
 				// The expression may have changed on the way. The old route
