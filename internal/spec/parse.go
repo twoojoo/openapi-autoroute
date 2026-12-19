@@ -1,5 +1,6 @@
 // Package spec downloads OpenAPI documents and reads the few parts that matter
-// for routing: paths, methods, path parameters and the x-autoroute-expose extension.
+// for routing: paths, methods, path parameters, who may call them and the
+// x-autoroute extensions.
 package spec
 
 import (
@@ -16,6 +17,16 @@ import (
 
 // ExposeKey marks an operation, or a whole path, as public or private.
 const ExposeKey = prefix + "expose"
+
+// AuthKey says which providers of the configuration protect an operation, when
+// that differs from the security of the document. LimitKey names a profile.
+const (
+	AuthKey  = prefix + "auth"
+	LimitKey = prefix + "rate-limit"
+)
+
+// None is the value of AuthKey and LimitKey that asks for nothing.
+const None = "none"
 
 const prefix = "x-autoroute-"
 
@@ -34,6 +45,23 @@ type Operation struct {
 	// Expose is nil when the document does not say.
 	Expose *bool
 	Params map[string]Param
+	// Access is what the document says about callers.
+	Access *Access
+}
+
+// Access is who may call an operation and how often, in the words of the
+// document. It is kept in the state, so it has to survive JSON unchanged.
+type Access struct {
+	// Declared is false when the document does not mention authentication.
+	Declared bool `json:"declared,omitempty"`
+	// Any lists alternatives: names and scopes that are needed together.
+	// Declared without alternatives means open to everybody.
+	Any []map[string][]string `json:"any,omitempty"`
+	// Direct is true when the names are providers and not security schemes.
+	Direct bool   `json:"direct,omitempty"`
+	Limit  string `json:"limit,omitempty"`
+	// Bad says what could not be understood. Such an operation stays closed.
+	Bad string `json:"bad,omitempty"`
 }
 
 type Document struct {
@@ -88,6 +116,8 @@ func Parse(b []byte) (*Document, error) {
 			continue
 		}
 		doc.unknown(p, item)
+		itemAccess := access(root, Access{}, "security")
+		itemAccess = access(item, itemAccess, "")
 		itemExpose, err := expose(item)
 		if err != nil {
 			doc.warn("%s: treated as private, %v", p, err)
@@ -123,6 +153,11 @@ func Parse(b []byte) (*Document, error) {
 			if e != nil {
 				o.Expose = e
 			}
+			a := access(op, itemAccess, "security")
+			if a.Bad != "" {
+				doc.warn("%s: %s", at, a.Bad)
+			}
+			o.Access = &a
 			doc.Operations = append(doc.Operations, o)
 		}
 	}
@@ -155,8 +190,8 @@ func (d *Document) warn(f string, a ...any) { d.Warnings = append(d.Warnings, fm
 // mistakes, which would otherwise go unnoticed.
 func (d *Document) unknown(at string, o object) {
 	for _, k := range sortedKeys(o) {
-		if strings.HasPrefix(strings.ToLower(k), prefix) && k != ExposeKey {
-			d.warn("%s: unknown field %s ignored, only %s exists", at, k, ExposeKey)
+		if strings.HasPrefix(strings.ToLower(k), prefix) && k != ExposeKey && k != AuthKey && k != LimitKey {
+			d.warn("%s: unknown field %s ignored, only %s, %s and %s exist", at, k, ExposeKey, AuthKey, LimitKey)
 		}
 	}
 }
@@ -172,6 +207,101 @@ func expose(o object) (*bool, error) {
 		return new(bool), fmt.Errorf("%s must be true or false, got %v", ExposeKey, v)
 	}
 	return &b, nil
+}
+
+// access reads what an object says about callers, on top of what applies
+// around it. The extension wins over the standard field, wherever each is.
+func access(o object, around Access, standard string) Access {
+	a := around
+	if raw, ok := o[standard]; ok && standard != "" && !a.Direct {
+		a.Declared, a.Any, a.Bad = true, nil, ""
+		list, ok := raw.([]any)
+		if !ok {
+			a.Bad = "security must be a list"
+		}
+		for _, r := range list {
+			m, ok := r.(object)
+			if !ok {
+				a.Bad = "security must list objects"
+				continue
+			}
+			need := map[string][]string{}
+			for name, v := range m {
+				scopes, ok := texts(v)
+				if !ok {
+					a.Bad = fmt.Sprintf("security: the scopes of %s must be a list of strings", name)
+				}
+				need[name] = scopes
+			}
+			a.Any = append(a.Any, need)
+		}
+		if len(a.Any) == 1 && len(a.Any[0]) == 0 {
+			a.Any = nil // "{}" alone is another way to say nobody is asked
+		}
+	}
+	if raw, ok := o[AuthKey]; ok {
+		a.Declared, a.Direct, a.Any, a.Bad = true, true, nil, ""
+		use, scopes := raw, []string(nil)
+		if m, isObject := raw.(object); isObject {
+			use = m["use"]
+			if v, has := m["scopes"]; has {
+				if scopes, ok = texts(v); !ok {
+					a.Bad = AuthKey + ": scopes must be a list of strings"
+				}
+			}
+			for _, k := range sortedKeys(m) {
+				if k != "use" && k != "scopes" {
+					a.Bad = fmt.Sprintf("%s: unknown field %q", AuthKey, k)
+				}
+			}
+		}
+		names, ok := texts(use)
+		if s, isText := use.(string); isText {
+			names, ok = []string{s}, s != ""
+		}
+		switch {
+		case !ok || len(names) == 0:
+			a.Bad = AuthKey + " must name a provider, or be " + None
+		case len(names) == 1 && names[0] == None:
+			if len(scopes) > 0 {
+				a.Bad = AuthKey + ": scopes need a provider"
+			}
+		default:
+			need := map[string][]string{}
+			for _, n := range names {
+				need[n] = nil
+			}
+			need[names[0]] = scopes
+			if len(names) > 1 && len(scopes) > 0 {
+				a.Bad = AuthKey + ": scopes are allowed with one provider only"
+			}
+			a.Any = []map[string][]string{need}
+		}
+	}
+	if raw, ok := o[LimitKey]; ok {
+		if a.Limit, ok = raw.(string); !ok || a.Limit == "" {
+			a.Bad = LimitKey + " must name a profile, or be " + None
+		}
+	}
+	return a
+}
+
+// texts reads a list of strings, sorted. An empty one is nil, as after JSON.
+func texts(v any) ([]string, bool) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	var out []string
+	for _, e := range list {
+		s, ok := e.(string)
+		if !ok || s == "" {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out, true
 }
 
 func params(root object, raw any) (map[string]Param, error) {

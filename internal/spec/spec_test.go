@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -137,5 +138,39 @@ func TestUnknownFields(t *testing.T) {
 	}
 	if d.Operations[0].Expose != nil || len(d.Warnings) != 2 {
 		t.Errorf("%+v %q", d.Operations[0], d.Warnings)
+	}
+}
+
+func TestAccess(t *testing.T) {
+	d, err := Parse([]byte(`
+openapi: 3.1.0
+security: [{oauth: [b, a]}]
+paths:
+  /inherits: {get: {}}
+  /open: {get: {security: []}}
+  /path: {x-autoroute-auth: key, x-autoroute-rate-limit: few, get: {security: [{oauth: []}]}, post: {x-autoroute-auth: none, x-autoroute-rate-limit: none}}
+  /both: {get: {x-autoroute-auth: {use: [key, ask]}}}
+  /bad: {get: {x-autoroute-auth: 7}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Access{}
+	for _, o := range d.Operations {
+		got[o.Method+" "+o.Path] = *o.Access
+	}
+	for k, want := range map[string]Access{
+		"GET /inherits": {Declared: true, Any: []map[string][]string{{"oauth": {"a", "b"}}}},
+		"GET /open":     {Declared: true},
+		"GET /path":     {Declared: true, Direct: true, Any: []map[string][]string{{"key": nil}}, Limit: "few"},
+		"POST /path":    {Declared: true, Direct: true, Limit: "none"},
+		"GET /both":     {Declared: true, Direct: true, Any: []map[string][]string{{"key": nil, "ask": nil}}},
+	} {
+		if !reflect.DeepEqual(got[k], want) {
+			t.Errorf("%s: %+v, want %+v", k, got[k], want)
+		}
+	}
+	if got["GET /bad"].Bad == "" || len(d.Warnings) != 1 {
+		t.Errorf("bad: %+v, warnings %v", got["GET /bad"], d.Warnings)
 	}
 }

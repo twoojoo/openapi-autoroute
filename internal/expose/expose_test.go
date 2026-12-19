@@ -368,3 +368,142 @@ func FuzzNotWords(f *testing.F) {
 		}
 	})
 }
+
+// guarded gives operations a policy: "!" in front of the path wants a token.
+func guarded(paths ...string) []Operation {
+	var out []Operation
+	for _, p := range paths {
+		p, locked := strings.CutPrefix(p, "!")
+		o := op(true, "GET", p)
+		if locked {
+			o.Policy.Auth = "token"
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+func tighter(a, b string) bool { return a == b || b == "" }
+
+func TestPoliciesAreKeptApart(t *testing.T) {
+	number := guarded("/y/{y}", "!/y/2020")
+	number[0].Params = map[string]spec.Param{"y": {Kind: "integer"}}
+	opposite := guarded("!/y/{y}", "/y/2020")
+	opposite[0].Params = map[string]spec.Param{"y": {Kind: "integer"}}
+	limits := guarded("/a/{x}", "/a/b")
+	limits[1].Policy.Limit = "few"
+	for _, tt := range []struct {
+		name    string
+		ops     []Operation
+		opt     Options
+		yes, no []string // on the routes without a token
+		skipped int
+	}{
+		{"a word", guarded("/o/{id}", "!/o/export"), Options{}, []string{"/o/1"}, []string{"/o/export", "/o/Export", "/o/%65xport", "/o/export.json"}, 0},
+		{"impossible to carve out", number, Options{}, nil, []string{"/y/2020", "/y/2021"}, 1},
+		{"the other way round nothing is at stake", opposite, Options{}, []string{"/y/2020"}, []string{"/y/2021"}, 0},
+		{"another version", guarded("/o/{id}"), Options{Public: guarded("!/o/export")}, []string{"/o/1"}, []string{"/o/Export"}, 0},
+		{"a rule", guarded("/{x}/list"), Options{Fences: []Fence{{Path: "/admin/**"}}}, []string{"/b/list"}, []string{"/admin/list", "/Admin/list"}, 0},
+		{"limits", limits, Options{}, []string{"/a/1", "/a/b"}, []string{"/a/B"}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.opt.Tighter = tighter
+			eps, skipped := Build(tt.ops, tt.opt)
+			if len(skipped) != tt.skipped {
+				t.Errorf("skipped %v", skipped)
+			}
+			var open []Endpoint
+			for _, e := range eps {
+				if e.Policy.Auth == "" {
+					open = append(open, e)
+				}
+			}
+			for _, p := range tt.yes {
+				if !passes(open, "GET", p) {
+					t.Errorf("%s should pass: %v", p, open)
+				}
+			}
+			for _, p := range tt.no {
+				if passes(open, "GET", p) {
+					t.Errorf("%s should not pass: %v", p, open)
+				}
+			}
+		})
+	}
+}
+
+// TestNoWayAroundAPolicy is TestNothingPrivatePasses for public operations: no
+// request may reach one that wants a token through a route that does not ask.
+func TestNoWayAroundAPolicy(t *testing.T) {
+	words := []string{"a", "ab", "export", "export-all", "ex", "me"}
+	rounds := 4000
+	if testing.Short() {
+		rounds = 500
+	}
+	allowed := 0
+	for seed := range rounds {
+		r := rand.New(rand.NewSource(int64(seed)))
+		var paths []string
+		seen := map[string]bool{}
+		for range 2 + r.Intn(9) {
+			path := ""
+			for j := range 1 + r.Intn(3) {
+				if r.Intn(2) == 0 {
+					path += fmt.Sprintf("/{p%d}", j)
+				} else {
+					path += "/" + words[r.Intn(len(words))]
+				}
+			}
+			if !seen[path] {
+				seen[path] = true
+				paths = append(paths, []string{"", "!"}[r.Intn(2)]+path)
+			}
+		}
+		ops := guarded(paths...)
+		clear(cache)
+		eps, _ := Build(ops, Options{Tighter: tighter})
+		var open []Endpoint
+		for _, e := range eps {
+			if e.Policy.Auth == "" {
+				open = append(open, e)
+			}
+		}
+		// On equal rank the model must assume the worst.
+		worst := make([]Operation, len(ops))
+		for i, o := range ops {
+			worst[i] = o
+			worst[i].Public = o.Policy.Auth == ""
+		}
+		for range 60 {
+			path := ""
+			for range 1 + r.Intn(3) {
+				s := words[r.Intn(len(words))]
+				switch r.Intn(7) {
+				case 0:
+					s = strings.ToUpper(s)
+				case 1:
+					s = fmt.Sprintf("%%%02x%s", s[0], s[1:])
+				case 2:
+					s += ";x=1"
+				case 3:
+					s += ".json"
+				case 4:
+					s = fmt.Sprint(r.Intn(1000))
+				}
+				path += "/" + s
+			}
+			if !passes(open, "GET", path) {
+				continue
+			}
+			allowed++
+			for _, ext := range []bool{false, true} {
+				if o := service(worst, "GET", path, ext); o != nil && !o.Public {
+					t.Fatalf("seed %d: %s reaches %s without a token\nops: %v\nroutes: %v", seed, path, o.Path, paths, open)
+				}
+			}
+		}
+	}
+	if allowed < rounds {
+		t.Fatalf("the test proves little: %d requests allowed", allowed)
+	}
+}

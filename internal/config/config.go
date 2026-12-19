@@ -38,9 +38,13 @@ type Config struct {
 	Mode     string   `yaml:"mode"`
 	// ConflictCheck lists every HTTPRoute in the cluster to warn about routes
 	// that already expose the same paths.
-	ConflictCheck *bool     `yaml:"conflictCheck"`
-	Defaults      Settings  `yaml:"defaults"`
-	Services      []Service `yaml:"services"`
+	ConflictCheck *bool `yaml:"conflictCheck"`
+	// Auth are the ways to authenticate, by name.
+	Auth map[string]Provider `yaml:"auth"`
+	// RateLimits are the profiles an operation can choose from.
+	RateLimits map[string]RateLimit `yaml:"rateLimits"`
+	Defaults   Settings             `yaml:"defaults"`
+	Services   []Service            `yaml:"services"`
 }
 
 // Settings can be set under defaults and overridden by each service.
@@ -60,6 +64,11 @@ type Settings struct {
 	Rollout  Rollout  `yaml:"rollout"`
 	// Strict leaves out operations with a parameter of unknown format.
 	Strict *bool `yaml:"strict"`
+	Auth   Auth  `yaml:"auth"`
+	// RateLimit is the profile of operations that do not choose one.
+	RateLimit string `yaml:"rateLimit"`
+	// CORS is left to the services when not set.
+	CORS *CORS `yaml:"cors"`
 }
 
 type Service struct {
@@ -73,7 +82,11 @@ type Service struct {
 	ExtraPaths []ExtraPath `yaml:"extraPaths"`
 	// DenyPrefixes answer 404 for whatever is not published under them.
 	DenyPrefixes []string `yaml:"denyPrefixes"`
-	Settings     `yaml:",inline"`
+	// Rules are obligations the document cannot loosen.
+	Rules    []Rule `yaml:"rules"`
+	Settings `yaml:",inline"`
+
+	limits bool // there are rate limits to choose from
 }
 
 // SpecSource says where the OpenAPI document is: exactly one field is set.
@@ -107,6 +120,11 @@ type ExtraPath struct {
 	Value string `yaml:"value"`
 	// Timeouts defaults to those of the service.
 	Timeouts Timeouts `yaml:"timeouts"`
+	// Auth is a provider or "none", required where auth is enabled.
+	Auth   string   `yaml:"auth"`
+	Scopes []string `yaml:"scopes"`
+	// RateLimit is a profile or "none".
+	RateLimit string `yaml:"rateLimit"`
 }
 
 type Timeouts struct {
@@ -195,6 +213,7 @@ func (c *Config) setDefaults() {
 	def(&c.Timeout, Duration(10*time.Second))
 	def(&c.Mode, ModeEnforce)
 	defPtr(&c.ConflictCheck, true)
+	c.providerDefaults()
 	d := &c.Defaults
 	def(&d.Expose, ExposeMarked)
 	def(&d.Removal.Policy, RemovalDrain)
@@ -238,6 +257,8 @@ func (c *Config) setDefaults() {
 			merged[k] = v
 		}
 		s.ParamPatterns = merged
+		s.policyDefaults(*d)
+		s.limits = len(c.RateLimits) > 0
 		for j := range s.ExtraPaths {
 			def(&s.ExtraPaths[j].Type, "PathPrefix")
 			def(&s.ExtraPaths[j].Timeouts.Request, s.Timeouts.Request)
@@ -284,6 +305,7 @@ func (c *Config) validate() error {
 	if len(c.Services) == 0 {
 		bad("services: at least one service is required")
 	}
+	c.validateProviders(bad)
 	seen := map[string]bool{}
 	for i, s := range c.Services {
 		at := fmt.Sprintf("services[%d]", i)
@@ -356,6 +378,7 @@ func (c *Config) validate() error {
 				bad("%s: exclude %q: %w", at, e, err)
 			}
 		}
+		c.validatePolicies(at, s, bad)
 		limits := map[Limit]bool{}
 		for _, e := range s.ExtraPaths {
 			if r := e.Timeouts.Request; r != nil {

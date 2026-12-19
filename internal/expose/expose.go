@@ -5,7 +5,6 @@ package expose
 import (
 	"fmt"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 
@@ -25,6 +24,24 @@ const (
 type Operation struct {
 	spec.Operation
 	Public bool
+	Policy Policy
+}
+
+// Policy is who may call an endpoint and how often. It is made by package
+// policy; here it only matters how two of them compare.
+type Policy struct {
+	Auth, CORS, Limit string
+	// Counter is set when the endpoint needs counters of its own.
+	Counter string
+}
+
+// Fence is a path that only operations it covers may reach. An empty Methods
+// is every method.
+type Fence struct {
+	Path    string
+	Methods []string
+	// Soft is for rules that are not about authentication.
+	Soft bool
 }
 
 // Endpoint is one match of a route. An empty Method matches every method.
@@ -35,6 +52,7 @@ type Endpoint struct {
 	Value    string
 	// Timeout of the request, empty when left to the gateway.
 	Timeout string
+	Policy  Policy
 }
 
 // Skipped is a public operation that was not published.
@@ -50,6 +68,15 @@ type Options struct {
 	Timeout       string
 	// Private lists operations private in other running versions.
 	Private []Operation
+	// Public lists the public operations of every running version. Only those
+	// with another policy matter.
+	Public []Operation
+	Fences []Fence
+	// PreflightPolicy is for the OPTIONS requests added by Preflight.
+	PreflightPolicy Policy
+	// Tighter tells whether the first Auth lets in nobody that the second
+	// keeps out. Required when operations have an Auth.
+	Tighter func(a, b string) bool
 }
 
 // Excluded tells whether an exclude pattern covers the path template.
@@ -98,6 +125,14 @@ type blocker struct {
 	// elsewhere is the shape of a path private in another version only. This
 	// version may publish that very path, to its own pods.
 	elsewhere string
+	// policy is set when the path is public. It only gets in the way of
+	// operations with another one.
+	policy *Policy
+	// fence is the pattern of a Fence: those inside are not concerned.
+	fence string
+	// soft paths are kept apart when possible, for limits to count right, but
+	// are no reason not to publish.
+	soft bool
 }
 
 // Resolved is how a public operation is matched.
@@ -138,9 +173,9 @@ func Endpoints(resolved []Resolved, ops []Operation, opt Options) []ForOperation
 	}
 	var out []ForOperation
 	for _, r := range resolved {
-		out = append(out, ForOperation{Endpoint{r.Path, r.Method, r.Type, r.Value, opt.Timeout}, r.Operation})
+		out = append(out, ForOperation{Endpoint{r.Path, r.Method, r.Type, r.Value, opt.Timeout, r.Policy}, r.Operation})
 		if opt.Preflight && !declaresOptions[r.Path] {
-			out = append(out, ForOperation{Endpoint{r.Path, "OPTIONS", r.Type, r.Value, opt.Timeout}, r.Operation})
+			out = append(out, ForOperation{Endpoint{r.Path, "OPTIONS", r.Type, r.Value, opt.Timeout, opt.PreflightPolicy}, r.Operation})
 		}
 	}
 	return out
@@ -235,28 +270,81 @@ func Resolve(ops []Operation, opt Options) ([]Resolved, []Skipped) {
 		block(o, true)
 	}
 	for _, e := range opt.Exclude {
-		b := blocker{name: "exclude " + e}
-		for _, s := range strings.Split(strings.TrimPrefix(e, "/"), "/") {
-			switch {
-			case s == "**":
-				b.open = true
-			case isWild(s):
-				b.segs = append(b.segs, segment{param: true})
-			default:
-				b.segs = append(b.segs, segment{literal: s})
+		blockers = append(blockers, pattern("exclude "+e, e))
+	}
+	// A parameter must not lead around the policy of another operation:
+	// /orders/{id}, open, also matches /orders/Export, and the service may
+	// take that for /orders/export, which is not.
+	protected := false
+	for _, f := range opt.Fences {
+		protected = true
+		b := pattern("rule "+f.Path, f.Path)
+		b.fence, b.soft = f.Path, f.Soft
+		for _, m := range f.Methods {
+			b.method = m
+			blockers = append(blockers, b)
+		}
+		if len(f.Methods) == 0 {
+			blockers = append(blockers, b)
+		}
+	}
+	guard := func(o Operation, segs []segment) {
+		protected = true
+		blockers = append(blockers, blocker{name: o.Method + " " + o.Path + " (another policy)", method: o.Method, segs: segs, elsewhere: Shape(o.Path), policy: &o.Policy})
+	}
+	policies := map[[2]string]bool{}
+	for _, o := range public {
+		policies[[2]string{o.Policy.Auth, o.Policy.Limit}] = true
+	}
+	for _, o := range opt.Public {
+		policies[[2]string{o.Policy.Auth, o.Policy.Limit}] = true
+	}
+	if len(policies) > 1 {
+		done := map[string]bool{}
+		for _, o := range public {
+			done[o.Method+" "+o.Path] = true
+			guard(o.Operation, o.segs)
+		}
+		for _, o := range opt.Public {
+			if k := o.Method + " " + o.Path; !done[k] && !Excluded(opt.Exclude, o.Path) {
+				done[k] = true
+				if segs, err := parse(o.Operation, opt.ParamPatterns); err == nil {
+					guard(o, segs)
+				}
 			}
 		}
-		blockers = append(blockers, b)
 	}
 
 	var out []Resolved
 	for _, o := range public {
 		relevant := blockers
-		if len(opt.Private) > 0 {
+		if len(opt.Private) > 0 || protected {
 			shape := Shape(o.Path)
-			relevant = slices.DeleteFunc(slices.Clone(blockers), func(b blocker) bool { return b.elsewhere == shape })
+			relevant = nil
+			for _, b := range blockers {
+				if b.method != "" && b.method != o.Method || b.elsewhere == shape ||
+					b.fence != "" && Excluded([]string{b.fence}, o.Path) {
+					continue
+				}
+				if b.policy != nil {
+					if b.policy.Auth == o.Policy.Auth && b.policy.Limit == o.Policy.Limit {
+						continue
+					}
+					b.soft = b.policy.Auth == o.Policy.Auth || opt.Tighter(o.Policy.Auth, b.policy.Auth)
+				}
+				relevant = append(relevant, b)
+			}
 		}
 		typ, value, err := match(o.Method, o.segs, relevant)
+		if err != nil && protected {
+			hard := relevant[:0]
+			for _, b := range relevant {
+				if !b.soft {
+					hard = append(hard, b)
+				}
+			}
+			typ, value, err = match(o.Method, o.segs, hard)
+		}
 		if err != nil {
 			skipped = append(skipped, Skipped{o.Method, o.Path, err.Error()})
 			continue
@@ -268,6 +356,21 @@ func Resolve(ops []Operation, opt Options) ([]Resolved, []Skipped) {
 		return a.Template+" "+a.Method < b.Template+" "+b.Method
 	})
 	return out, skipped
+}
+
+func pattern(name, path string) blocker {
+	b := blocker{name: name}
+	for _, s := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		switch {
+		case s == "**":
+			b.open = true
+		case isWild(s):
+			b.segs = append(b.segs, segment{param: true})
+		default:
+			b.segs = append(b.segs, segment{literal: s})
+		}
+	}
+	return b
 }
 
 // unparsed covers a private path we cannot read: its literal segments are kept

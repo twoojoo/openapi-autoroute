@@ -101,3 +101,82 @@ func TestRefuses(t *testing.T) {
 		}
 	}
 }
+
+const policies = `
+auth:
+  oauth: {jwt: {issuer: "https://id", jwks: {uri: "https://id/jwks", cache: 1h}}}
+  key: {apiKey: {secrets: [{name: keys}]}}
+  ask: {external: {service: {name: authz, port: 80}}}
+  login: {oidc: {issuer: "https://id", clientID: me, clientSecret: {name: s}}}
+  staff: {basic: {secret: {name: staff}}}
+rateLimits:
+  short: {requests: 100, per: minute, by: user}
+  long: {scope: shared, limits: [{requests: 2, per: second, by: [ip]}, {requests: 9, per: day}]}
+defaults:
+  parentRefs: [{name: gw}]
+  hostnames: [api.example.com]
+  auth: {enabled: true, schemes: {bearer: oauth}}
+  rateLimit: short
+  cors: {origins: ["https://app.example.com"], credentials: true}
+services:
+  - name: a
+    namespace: shop
+    port: 80
+    spec: {path: /o}
+    rules: [{path: /admin/**, auth: oauth, scopes: [admin], rateLimit: long}]
+    extraPaths: [{value: /ws, auth: none}]
+  - {name: b, namespace: shop, port: 80, spec: {path: /o}, auth: {enabled: false}, rateLimit: none}
+`
+
+func TestPolicies(t *testing.T) {
+	c, err := Parse([]byte(policies))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := c.Services[0], c.Services[1]
+	if !*a.Auth.Enabled || a.Auth.Schemes["bearer"] != "oauth" || a.RateLimit != "short" || a.CORS == nil || !a.Policies() {
+		t.Errorf("a: %+v", a)
+	}
+	if *b.Auth.Enabled || b.RateLimit != "none" {
+		t.Errorf("b: %+v", b)
+	}
+	if c.Auth["oauth"].JWT.UserClaim != "sub" || c.Auth["key"].APIKey.Header != "X-API-Key" || c.Auth["ask"].External.Protocol != "http" {
+		t.Errorf("providers: %+v", c.Auth)
+	}
+	short, long := c.RateLimits["short"], c.RateLimits["long"]
+	if *short.Stable || !*long.Stable || short.Scope != ScopeEndpoint || len(short.Limits) != 1 || short.Limits[0].By[0] != ByUser {
+		t.Errorf("limits: %+v %+v", short, long)
+	}
+	plain, err := Parse([]byte(good))
+	if err != nil || plain.Services[0].Policies() {
+		t.Errorf("policies nobody asked for: %v", err)
+	}
+	for _, tt := range []struct{ from, to, want string }{
+		{"auth: oauth, scopes", "auth: nope, scopes", "no auth provider"},
+		{"auth: oauth, scopes", "auth: key, scopes", "only a jwt"},
+		{"auth: oauth, scopes", "auth: none, scopes", "no auth provider"},
+		{"rateLimit: long", "rateLimit: nope", "no rate limit"},
+		{"rateLimit: short", "rateLimit: nope", "no rate limit"},
+		{"/ws, auth: none", "/ws", "say who may call it"},
+		{"bearer: oauth", "bearer: nope", "no auth provider"},
+		{"per: minute", "per: week", "per must be"},
+		{"by: user", "by: name", "by \"name\""},
+		{"requests: 100", "requests: 0", "at least 1"},
+		{"scope: shared", "scope: all", "scope must be"},
+		{`issuer: "https://id", jwks`, `jwks`, "issuer is required"},
+		{"cache: 1h", "configMap: x", "exactly one of jwks"},
+		{"basic: {secret: {name: staff}}", "", "exactly one of jwt"},
+		{"port: 80}}}", "port: 80}, protocol: grpc, path: /x}}", "only for http"},
+		{`["https://app.example.com"]`, `["*"]`, "not allowed for every origin"},
+		{"login:", "none:", "not a valid name"},
+		{"enabled: false}", "enabled: false}, rules: [{path: /x, auth: oauth}]", "needs auth.enabled"},
+	} {
+		if !strings.Contains(policies, tt.from) {
+			t.Fatalf("bad test: %q", tt.from)
+		}
+		_, err := Parse([]byte(strings.Replace(policies, tt.from, tt.to, 1)))
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%q: error %v, want %q", tt.to, err, tt.want)
+		}
+	}
+}
