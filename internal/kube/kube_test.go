@@ -32,7 +32,8 @@ func cluster(t *testing.T, objs ...runtime.Object) *Cluster {
 	if err := gwv1.Install(s); err != nil {
 		t.Fatal(err)
 	}
-	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(s, map[schema.GroupVersionResource]string{routes: "HTTPRouteList", filters: "HTTPRouteFilterList"}, objs...)
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(s, map[schema.GroupVersionResource]string{routes: "HTTPRouteList", filters: "HTTPRouteFilterList",
+		policies[route.SecurityKind]: "SecurityPolicyList", policies[route.TrafficKind]: "BackendTrafficPolicyList"}, objs...)
 	return &Cluster{dyn: dyn, core: fake.NewClientset(), namespace: "ctl", instance: "one", versions: map[string]string{}, watch: newWatches()}
 }
 

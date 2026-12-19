@@ -16,6 +16,8 @@ import (
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
 	"github.com/twoojoo/openapi-autoroute/internal/engine"
+	"github.com/twoojoo/openapi-autoroute/internal/expose"
+	"github.com/twoojoo/openapi-autoroute/internal/policy"
 	"github.com/twoojoo/openapi-autoroute/internal/route"
 	"github.com/twoojoo/openapi-autoroute/internal/spec"
 	"github.com/twoojoo/openapi-autoroute/internal/state"
@@ -121,6 +123,17 @@ func printYAML(out io.Writer, rs []engine.Result) error {
 		if err := errors.Join(r.SpecErr, r.Err); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", r.Service, err)
 		}
+		for _, o := range r.Policies {
+			b, err := yaml.Marshal(map[string]any{
+				"apiVersion": route.PolicyVersion, "kind": o.Kind,
+				"metadata": map[string]any{"name": o.Name, "namespace": o.Namespace, "labels": o.Labels},
+				"spec":     o.Spec,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "---\n%s", b)
+		}
 		for _, rt := range r.Routes {
 			b, err := yaml.Marshal(map[string]any{
 				"apiVersion": rt.APIVersion, "kind": rt.Kind,
@@ -160,6 +173,9 @@ func printTable(out io.Writer, rs []engine.Result, live bool) {
 			to := ""
 			if vs := r.Pinned[route.Key(e)]; len(vs) > 0 {
 				to = "\tonly version " + strings.Join(vs, ", ")
+			}
+			if len(r.Policies) > 0 {
+				to = "\t" + access(e.Policy) + to
 			}
 			fmt.Fprintf(w, "  %s\t%s\t%s%s\n", m, strings.TrimPrefix(e.Template, "extra:"), e.Type, to)
 		}
@@ -201,6 +217,18 @@ func printTable(out io.Writer, rs []engine.Result, live bool) {
 			}
 		}
 	}
+}
+
+// access describes who may call an endpoint, and how often.
+func access(p expose.Policy) string {
+	out := "open"
+	if p.Auth != "" {
+		out = policy.DecodeAuth(p.Auth).Names()
+	}
+	if p.Limit != "" {
+		out += ", limit " + policy.DecodeLimit(p.Limit).String()
+	}
+	return out
 }
 
 func prune(ctx context.Context, args []string, out io.Writer) error {

@@ -24,12 +24,42 @@ type fake struct {
 	routes  map[string]gwv1.HTTPRoute
 	foreign []gwv1.HTTPRoute
 	states  map[string]state.Service
+	objects map[string]route.Object // policies, by namespace and ID
+	above   []GatewayPolicy
+	blind   error // reading policies fails
 	writes  int
 	fail    error
 }
 
 func newFake() *fake {
-	return &fake{routes: map[string]gwv1.HTTPRoute{}, states: map[string]state.Service{}}
+	return &fake{routes: map[string]gwv1.HTTPRoute{}, states: map[string]state.Service{}, objects: map[string]route.Object{}}
+}
+
+func (f *fake) Policies(_ context.Context, ns string) ([]route.Object, error) {
+	if f.blind != nil {
+		return nil, f.blind
+	}
+	var out []route.Object
+	for _, k := range sortedKeys(f.objects) {
+		if f.objects[k].Namespace == ns {
+			out = append(out, f.objects[k])
+		}
+	}
+	return out, nil
+}
+func (f *fake) ApplyPolicy(_ context.Context, o route.Object) (bool, error) {
+	if f.fail != nil {
+		return false, f.fail
+	}
+	f.writes++
+	f.objects[o.Namespace+"/"+o.ID()] = o
+	return false, nil
+}
+func (f *fake) GatewayPolicies(context.Context) ([]GatewayPolicy, error) { return f.above, nil }
+func (f *fake) DeletePolicy(_ context.Context, o route.Object) error {
+	f.writes++
+	delete(f.objects, o.Namespace+"/"+o.ID())
+	return nil
 }
 func (f *fake) Routes(_ context.Context, ns string) ([]gwv1.HTTPRoute, error) {
 	var out []gwv1.HTTPRoute

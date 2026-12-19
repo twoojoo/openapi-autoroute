@@ -169,6 +169,14 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// Gateway writes the duration the way Gateway API wants it.
+func (d Duration) Gateway() string {
+	if s := d.Std() / time.Second; d.Std()%time.Second == 0 {
+		return fmt.Sprintf("%ds", s)
+	}
+	return fmt.Sprintf("%dms", max(1, d.Std()/time.Millisecond))
+}
+
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
 // SpecURL is the address the document is downloaded from.

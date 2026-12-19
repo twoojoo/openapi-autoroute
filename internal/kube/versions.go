@@ -57,6 +57,10 @@ type watches struct {
 	mu      sync.Mutex
 	byNS    map[string]*watched
 	changes chan struct{}
+	// policies lists the namespaces where policies are watched, as long as
+	// the process lives.
+	policies map[string]bool
+	forever  chan struct{}
 }
 
 // Changes receives a value soon after pods or services change. Several
@@ -64,7 +68,7 @@ type watches struct {
 func (c *Cluster) Changes() <-chan struct{} { return c.watch.changes }
 
 func newWatches() *watches {
-	return &watches{byNS: map[string]*watched{}, changes: make(chan struct{}, 1)}
+	return &watches{byNS: map[string]*watched{}, changes: make(chan struct{}, 1), policies: map[string]bool{}, forever: make(chan struct{})}
 }
 
 func (w *watches) changed() {

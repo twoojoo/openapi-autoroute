@@ -47,6 +47,15 @@ type Cluster interface {
 	DeleteService(ctx context.Context, namespace, name string) error
 	// OpenGate marks the routes of a pod as ready.
 	OpenGate(ctx context.Context, namespace, pod string) error
+	// Policies returns the policies of this instance in a namespace.
+	Policies(ctx context.Context, namespace string) ([]route.Object, error)
+	// ApplyPolicy tells whether the gateway has nothing left to say about it,
+	// which is never true for a real one. It must refuse to overwrite a policy
+	// of someone else.
+	ApplyPolicy(ctx context.Context, o route.Object) (bool, error)
+	DeletePolicy(ctx context.Context, o route.Object) error
+	// GatewayPolicies returns what others demand for whole gateways.
+	GatewayPolicies(ctx context.Context) ([]GatewayPolicy, error)
 	// Tell attaches a message to a pod.
 	Tell(ctx context.Context, namespace, pod, message string) error
 }
@@ -73,6 +82,8 @@ type Engine struct {
 	Quick bool
 	// Memory lives across cycles. Losing it is harmless.
 	Memory *Memory
+
+	listed map[string][]route.Object // in this cycle, by namespace
 }
 
 // Result describes what happened to one service in one cycle.
@@ -90,6 +101,10 @@ type Result struct {
 	// recently to be believed.
 	Settling []string
 	Routes   []gwv1.HTTPRoute
+	// Policies are the objects the routes need. Refused counts those the
+	// gateway did not accept.
+	Policies []route.Object
+	Refused  int
 	Added    []string
 	Dropped  []string
 	Changed  bool
@@ -104,6 +119,7 @@ type Result struct {
 	moving  bool         // a change that matters to requests was just written
 	emptied bool         // some routes are still to be deleted
 	early   []PodVersion // versions that need a Service in advance
+	arming  bool         // some policy is not in force yet
 	// Gated counts the pods waiting for their routes.
 	Gated int
 	// Again asks for another cycle soon: something is half way.
@@ -118,6 +134,7 @@ func (e *Engine) Cycle(ctx context.Context, cfg *config.Config) ([]Result, error
 	if e.Memory == nil {
 		e.Memory = NewMemory()
 	}
+	e.listed = nil
 	states, err := e.Cluster.States(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read state: %w", err)
@@ -156,6 +173,7 @@ func (e *Engine) Cycle(ctx context.Context, cfg *config.Config) ([]Result, error
 	if *cfg.ConflictCheck {
 		foreign, foreignErr = e.Cluster.ForeignRoutes(ctx)
 	}
+	above, aboveErr := e.above(ctx, cfg)
 
 	docs := e.fetchAll(ctx, cfg, states)
 	claims := map[string]string{}
@@ -172,10 +190,11 @@ func (e *Engine) Cycle(ctx context.Context, cfg *config.Config) ([]Result, error
 			results = append(results, Result{Service: svc.Name, Namespace: svc.Namespace, Err: err})
 			continue
 		}
-		r := e.reconcile(ctx, svc, docs[i], prev, known, live[svc.Name], claims)
+		r := e.reconcile(ctx, cfg, svc, docs[i], prev, known, live[svc.Name], claims)
 		if foreignErr != nil {
 			r.Warnings = append(r.Warnings, "conflict check failed: "+foreignErr.Error())
 		}
+		r.Warnings = append(r.Warnings, replaced(svc, r.Policies, above, aboveErr)...)
 		r.Warnings = append(r.Warnings, widerRoutes(svc, r.Endpoints, foreign)...)
 		results = append(results, r)
 	}
@@ -252,22 +271,38 @@ func (e *Engine) fetchAll(ctx context.Context, cfg *config.Config, states map[st
 	return out
 }
 
-func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, prev state.Service, known bool, live []gwv1.HTTPRoute, claims map[string]string) Result {
+func (e *Engine) reconcile(ctx context.Context, cfg *config.Config, svc config.Service, f fetched, prev state.Service, known bool, live []gwv1.HTTPRoute, claims map[string]string) Result {
 	r := Result{Service: svc.Name, Namespace: svc.Namespace, SpecErr: f.err}
-	next := state.Service{Name: svc.Name, Namespace: svc.Namespace, Former: former(prev, svc.Namespace), Ops: prev.Ops}
+	next := state.Service{Name: svc.Name, Namespace: svc.Namespace, Former: former(prev, svc.Namespace), Ops: prev.Ops, Policies: prev.Policies}
+	acc := newAccess(cfg, svc)
 	if f.blind != nil {
 		r.Warnings = append(r.Warnings, "versions are not visible, every endpoint goes to all pods: "+f.blind.Error())
 	}
 	var placed []rollout.Placed
 	if f.pods != nil {
-		placed = e.byVersion(svc, f.pods, prev, &next, &r)
+		placed = e.byVersion(cfg, acc, f.pods, prev, &next, &r)
 	} else {
-		placed = e.together(svc, f, prev, &next, &r)
+		placed = e.together(cfg, acc, f, prev, &next, &r)
 	}
 
 	var wanted []rollout.Placed
-	for _, ep := range route.Extra(svc.ExtraPaths) {
+	for i, ep := range route.Extra(svc.ExtraPaths) {
+		p, err := acc.Extra(svc.ExtraPaths[i])
+		if err != nil {
+			r.Skipped = append(r.Skipped, expose.Skipped{Template: ep.Template, Reason: err.Error()})
+			continue
+		}
+		ep.Policy = p
 		wanted = append(wanted, rollout.Placed{Endpoint: ep, Anywhere: true})
+	}
+	logins := map[string]bool{}
+	for _, p := range append(slices.Clone(wanted), placed...) {
+		for _, ep := range route.Callbacks(p.Policy) {
+			if !logins[ep.Value] {
+				logins[ep.Value] = true
+				wanted = append(wanted, rollout.Placed{Endpoint: ep, Anywhere: true})
+			}
+		}
 	}
 	for _, p := range append(wanted, placed...) {
 		if owner := claim(claims, svc, p.Endpoint); owner != "" {
@@ -284,7 +319,11 @@ func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, p
 			r.Pinned[route.Key(p.Endpoint)] = p.Versions
 		}
 	}
-	waiting := e.arrange(ctx, svc, append(wanted, placed...), f.pods, next.Ops, live, &r)
+	wantsPolicies := slices.ContainsFunc(r.Endpoints, func(ep expose.Endpoint) bool { return ep.Policy != expose.Policy{} })
+	needed := needsPolicies(wantsPolicies, live, prev.Policies)
+	next.Policies = needed // before the first one exists, to find them all again
+	arm := e.arm(ctx, svc, needed, wantsPolicies, &r)
+	waiting := e.arrange(ctx, svc, append(wanted, placed...), f.pods, next.Ops, live, arm, &r)
 	r.Routes = append(r.Routes, route.Deny(svc, e.Instance)...) // last: nothing is denied before it is published
 
 	// The state goes first: if a later step fails, the next cycle still knows
@@ -298,18 +337,32 @@ func (e *Engine) reconcile(ctx context.Context, svc config.Service, f fetched, p
 		}
 	}
 	e.apply(ctx, r.Routes, live, &r)
-	if r.Err == nil && !r.emptied && len(next.Former) > 0 {
+	left := false
+	if needed && r.Err == nil {
+		for _, ns := range append([]string{svc.Namespace}, next.Former...) {
+			if e.dropPolicies(ctx, ns, svc.Name, append(slices.Clone(live), r.Routes...), r.Policies, &r) {
+				left = left || ns != svc.Namespace
+				next.Policies = true
+			} else if ns == svc.Namespace {
+				next.Policies = len(r.Policies) > 0
+			}
+		}
+	}
+	if r.Err == nil && !r.emptied && !left && len(next.Former) > 0 {
 		for _, ns := range next.Former {
 			r.Err = errors.Join(r.Err, e.dropServices(ctx, ns, svc.Name, nil, 0))
 		}
 		next.Former = nil
+		r.Err = errors.Join(r.Err, e.Cluster.SaveState(ctx, next))
+	} else if r.Err == nil && needed && !next.Policies {
 		r.Err = errors.Join(r.Err, e.Cluster.SaveState(ctx, next))
 	}
 	e.finish(ctx, svc, f.pods, live, waiting, &r)
 	return r
 }
 
-// published adds what the configuration says to a document.
+// published adds what the configuration says to a document. What the document
+// says about callers is left out where it can have no effect.
 func published(svc config.Service, ops []spec.Operation) []expose.Operation {
 	out := make([]expose.Operation, len(ops))
 	for i, o := range ops {
@@ -317,22 +370,20 @@ func published(svc config.Service, ops []spec.Operation) []expose.Operation {
 		if o.Expose != nil {
 			public = *o.Expose
 		}
+		if a := o.Access; a != nil && !svc.Policies() && !a.Direct && a.Limit == "" && !strings.HasPrefix(a.Bad, "x-") {
+			o.Access = nil
+		}
 		out[i] = expose.Operation{Operation: o, Public: public}
 	}
 	return out
 }
 
-func options(svc config.Service) expose.Options {
-	return expose.Options{
-		Exclude: svc.Exclude, ParamPatterns: svc.ParamPatterns, Preflight: *svc.Preflight, Strict: *svc.Strict,
-		Timeout: route.Timeout(svc.Timeouts),
-	}
-}
-
 // together treats the service as a whole: one document, from any pod.
-func (e *Engine) together(svc config.Service, f fetched, prev state.Service, next *state.Service, r *Result) []rollout.Placed {
+func (e *Engine) together(cfg *config.Config, acc *access, f fetched, prev state.Service, next *state.Service, r *Result) []rollout.Placed {
+	svc := acc.svc
 	if f.err == nil {
 		r.Warnings = append(r.Warnings, f.doc.Warnings...)
+		r.Warnings = append(r.Warnings, ignored(cfg, svc, f.doc.Operations)...)
 	}
 	key := svc.Namespace + "/" + svc.Name
 	if rep, ok := e.Memory.reports[key]; ok && f.old {
@@ -344,7 +395,7 @@ func (e *Engine) together(svc config.Service, f fetched, prev state.Service, nex
 			rem.Policy = config.RemovalDelayed // nobody knows when the last old pod goes
 		}
 		var rep state.Report
-		next.Ops, rep = state.Merge(prev.Ops, published(svc, f.doc.Operations), e.Now(), state.Policy{Removal: rem, MaxPercent: *svc.MaxRemovalPercent, Settle: svc.Settle.Std()})
+		next.Ops, rep = state.Merge(prev.Ops, published(svc, f.doc.Operations), e.Now(), state.Policy{Removal: rem, MaxPercent: *svc.MaxRemovalPercent, Settle: svc.Settle.Std(), Loosens: acc.loosens})
 		r.Pending, r.Held = rep.Pending, rep.Held
 		e.Memory.reports[key] = rep
 	}
@@ -355,12 +406,13 @@ func (e *Engine) together(svc config.Service, f fetched, prev state.Service, nex
 	}
 	// Also without a fresh document: the configuration may have changed, and
 	// an exclusion must work while the service is down.
-	return everywhere(next.Ops, options(svc), r)
+	return everywhere(next.Ops, acc, acc.options(), r)
 }
 
-func everywhere(ops []state.Op, opt expose.Options, r *Result) []rollout.Placed {
-	eps, skipped := expose.Build(state.Operations(ops), opt)
-	r.Skipped = skipped
+func everywhere(ops []state.Op, acc *access, opt expose.Options, r *Result) []rollout.Placed {
+	decided, refused := acc.decide(state.Operations(ops))
+	eps, skipped := expose.Build(decided, opt)
+	r.Skipped = append(refused, skipped...)
 	out := make([]rollout.Placed, len(eps))
 	for i, ep := range eps {
 		out[i] = rollout.Placed{Endpoint: ep, Anywhere: true}
@@ -399,7 +451,11 @@ func (e *Engine) retire(ctx context.Context, rem config.Removal, s state.Service
 		r.Routes = live
 		return
 	}
-	if e.apply(ctx, nil, live, r); r.Err == nil {
+	e.apply(ctx, nil, live, r)
+	if r.Err == nil && s.Policies && e.dropPolicies(ctx, s.Namespace, s.Name, live, nil, r) {
+		return // once the routes are gone
+	}
+	if r.Err == nil {
 		r.Err = errors.Join(e.dropServices(ctx, s.Namespace, s.Name, nil, 0), e.Cluster.DeleteState(ctx, s.Name))
 	}
 }

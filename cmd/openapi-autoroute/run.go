@@ -201,7 +201,7 @@ func (l *loop) report(r engine.Result) {
 	}
 	l.once(r.Service, "spec", "document not usable, the routes stay as they are", text(r.SpecErr))
 	l.once(r.Service, "error", "update failed", text(r.Err))
-	l.once(r.Service, "rejected", "the gateway refused a route", strings.Join(r.Rejected, "; "))
+	l.once(r.Service, "rejected", "the gateway refused a route or a policy", strings.Join(r.Rejected, "; "))
 	held := ""
 	if r.Held {
 		held = "too many operations disappeared at once: check the document, then run prune to confirm"

@@ -28,10 +28,11 @@ func TestHandler(t *testing.T) {
 	want("waiting for the lease", 200, 200)
 	s.Leading()
 	want("before the first cycle", 200, 503)
-	s.Observe([]engine.Result{{Service: "a", Pending: 2, SpecErr: errors.New("down")}, {Service: "b", Changed: true}}, time.Second)
+	s.Observe([]engine.Result{{Service: "a", Pending: 2, Rejected: []string{"route", "policy"}, Refused: 1, SpecErr: errors.New("down")}, {Service: "b", Changed: true}}, time.Second)
 	want("after a cycle", 200, 200)
 	_, m := get("/metrics")
 	for _, l := range []string{`autoroute_pending_removals{service="a"} 2`, `autoroute_spec_up{service="a"} 0`,
+		`autoroute_rejected_routes{service="a"} 1`, `autoroute_rejected_policies{service="a"} 1`,
 		`autoroute_spec_up{service="b"} 1`, `autoroute_changes_total{service="b"} 1`} {
 		if !strings.Contains(m, l) {
 			t.Errorf("metrics lack %s", l)

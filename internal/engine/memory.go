@@ -6,6 +6,7 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
+	"github.com/twoojoo/openapi-autoroute/internal/route"
 	"github.com/twoojoo/openapi-autoroute/internal/state"
 )
 
@@ -16,6 +17,24 @@ type ReadOnly struct {
 	Cluster Cluster // may be nil
 	states  map[string]state.Service
 }
+
+func (m *ReadOnly) Policies(ctx context.Context, ns string) ([]route.Object, error) {
+	if m.Cluster == nil {
+		return nil, nil
+	}
+	return m.Cluster.Policies(ctx, ns)
+}
+
+func (m *ReadOnly) GatewayPolicies(ctx context.Context) ([]GatewayPolicy, error) {
+	if m.Cluster == nil {
+		return nil, nil
+	}
+	return m.Cluster.GatewayPolicies(ctx)
+}
+
+// ApplyPolicy says yes, to show where things would end up.
+func (m *ReadOnly) ApplyPolicy(context.Context, route.Object) (bool, error) { return true, nil }
+func (m *ReadOnly) DeletePolicy(context.Context, route.Object) error        { return nil }
 
 func (m *ReadOnly) Routes(ctx context.Context, ns string) ([]gwv1.HTTPRoute, error) {
 	if m.Cluster == nil {

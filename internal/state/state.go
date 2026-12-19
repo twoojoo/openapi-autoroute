@@ -29,8 +29,10 @@ type Op struct {
 	Public bool                  `json:"public,omitempty"`
 	// Mark is the x-autoroute-expose of the document, nil when absent. It tells a change
 	// of the document from one of the configuration.
-	Mark         *bool      `json:"mark,omitempty"`
-	MissingSince *time.Time `json:"missingSince,omitempty"`
+	Mark *bool `json:"mark,omitempty"`
+	// Access is nil when it did not matter at the time of writing.
+	Access       *spec.Access `json:"access,omitempty"`
+	MissingSince *time.Time   `json:"missingSince,omitempty"`
 	// Next is what the document says now, while it is not believed yet.
 	Next *Change `json:"next,omitempty"`
 }
@@ -40,6 +42,7 @@ type Change struct {
 	Public bool                  `json:"public,omitempty"`
 	Mark   *bool                 `json:"mark,omitempty"`
 	Params map[string]spec.Param `json:"params,omitempty"`
+	Access *spec.Access          `json:"access,omitempty"`
 	Since  time.Time             `json:"since"`
 	Reads  int                   `json:"reads"`
 }
@@ -51,6 +54,8 @@ type Service struct {
 	// have to be deleted.
 	Former []string `json:"former,omitempty"`
 	Ops    []Op     `json:"ops"`
+	// Policies is true while there may be policies to delete one day.
+	Policies bool `json:"policies,omitempty"`
 	// Version is the one running alone when Ops was written.
 	Version string `json:"version,omitempty"`
 	// Versions holds the operations of each one while several are running.
@@ -66,6 +71,9 @@ type Policy struct {
 	MaxPercent int
 	// Settle is negative when the document is known to be the current one.
 	Settle time.Duration
+	// Loosens tells whether the second asks callers for less than the first,
+	// or for something else.
+	Loosens func(old, fresh spec.Operation) bool
 }
 
 type Report struct {
@@ -90,9 +98,9 @@ func Merge(prev []Op, doc []expose.Operation, now time.Time, p Policy) ([]Op, Re
 			continue
 		}
 		current[k] = true
-		fresh := Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose}
+		fresh := Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose, Access: o.Access}
 		if old, ok := before[k]; ok && p.Settle >= 0 {
-			fresh = settle(old, fresh, now, p.Settle)
+			fresh = settle(old, fresh, now, p)
 		}
 		next = append(next, fresh)
 	}
@@ -144,7 +152,7 @@ func TooMany(leaving, public, maxPercent int) bool {
 // During a rollout old and new pods answer in turn. Whatever restricts access
 // applies at once; whatever widens it waits until the document has said the
 // same for long enough. So a revocation cannot be undone by an old pod.
-func settle(old, fresh Op, now time.Time, wait time.Duration) Op {
+func settle(old, fresh Op, now time.Time, p Policy) Op {
 	out, holding := fresh, false
 	if fresh.Public && !old.Public && !reflect.DeepEqual(old.Mark, fresh.Mark) {
 		out.Public, out.Mark, holding = false, old.Mark, true
@@ -166,14 +174,20 @@ func settle(old, fresh Op, now time.Time, wait time.Duration) Op {
 		}
 	}
 	out.Params = clean(out.Params)
+	if out.Public && old.Access != nil && fresh.Access != nil && !reflect.DeepEqual(old.Access, fresh.Access) &&
+		p.Loosens(old.operation(), fresh.operation()) {
+		a := *old.Access
+		a.Limit = fresh.Access.Limit
+		out.Access, holding = &a, true
+	}
 	if !holding {
 		return out
 	}
-	c := Change{Public: fresh.Public, Mark: fresh.Mark, Params: fresh.Params, Since: now.UTC().Truncate(time.Second), Reads: 1}
-	if n := old.Next; n != nil && n.Public == c.Public && reflect.DeepEqual(n.Mark, c.Mark) && reflect.DeepEqual(n.Params, c.Params) {
+	c := Change{Public: fresh.Public, Mark: fresh.Mark, Params: fresh.Params, Access: fresh.Access, Since: now.UTC().Truncate(time.Second), Reads: 1}
+	if n := old.Next; n != nil && n.Public == c.Public && reflect.DeepEqual(n.Mark, c.Mark) && reflect.DeepEqual(n.Params, c.Params) && reflect.DeepEqual(n.Access, c.Access) {
 		c.Since, c.Reads = n.Since, min(n.Reads+1, settleReads)
 	}
-	if c.Reads >= settleReads && now.Sub(c.Since) >= wait {
+	if c.Reads >= settleReads && now.Sub(c.Since) >= p.Settle {
 		return fresh
 	}
 	out.Next = &c
@@ -224,19 +238,20 @@ func Sort(ops []Op) {
 func Operations(ops []Op) []expose.Operation {
 	out := make([]expose.Operation, len(ops))
 	for i, o := range ops {
-		out[i] = expose.Operation{
-			Operation: spec.Operation{Path: o.Path, Method: o.Method, Params: o.Params, Expose: o.Mark},
-			Public:    o.Public,
-		}
+		out[i] = expose.Operation{Operation: o.operation(), Public: o.Public}
 	}
 	return out
+}
+
+func (o Op) operation() spec.Operation {
+	return spec.Operation{Path: o.Path, Method: o.Method, Params: o.Params, Expose: o.Mark, Access: o.Access}
 }
 
 // From is the reverse of Operations.
 func From(ops []expose.Operation) []Op {
 	out := make([]Op, len(ops))
 	for i, o := range ops {
-		out[i] = Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose}
+		out[i] = Op{Path: o.Path, Method: o.Method, Params: clean(o.Params), Public: o.Public, Mark: o.Expose, Access: o.Access}
 	}
 	Sort(out)
 	return out

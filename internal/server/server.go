@@ -30,6 +30,8 @@ type Server struct {
 	specOK    *prometheus.GaugeVec
 	specTime  *prometheus.GaugeVec
 	rejected  *prometheus.GaugeVec
+	policies  *prometheus.GaugeVec
+	refused   *prometheus.GaugeVec
 	errors    *prometheus.CounterVec
 	changes   *prometheus.CounterVec
 	configOK  prometheus.Gauge
@@ -60,6 +62,8 @@ func New() *Server {
 	s.specOK = gauge("spec_up", "1 when the last download of the document was usable.")
 	s.specTime = gauge("spec_last_success_timestamp_seconds", "When the document was last usable.")
 	s.rejected = gauge("rejected_routes", "Routes the gateway did not accept.")
+	s.policies = gauge("policies", "Policies of Envoy Gateway in use for the service.")
+	s.refused = gauge("rejected_policies", "Policies the gateway did not accept: their endpoints are closed.")
 	s.errors = counter("errors_total", "Cycles in which the cluster could not be updated.")
 	s.changes = counter("changes_total", "Cycles that changed at least one route.")
 	s.configOK = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "autoroute", Name: "config_up", Help: "0 when the configuration file is invalid and the previous one is in use."})
@@ -79,7 +83,7 @@ func (s *Server) Leading()         { s.leader.Store(true) }
 
 // Observe records a finished cycle. interval tells when the next is due.
 func (s *Server) Observe(rs []engine.Result, interval time.Duration) {
-	for _, g := range []*prometheus.GaugeVec{s.endpoints, s.skipped, s.pending, s.settling, s.held, s.specOK, s.rejected, s.versions, s.pinned, s.gated} {
+	for _, g := range []*prometheus.GaugeVec{s.endpoints, s.skipped, s.pending, s.settling, s.held, s.specOK, s.rejected, s.versions, s.pinned, s.gated, s.policies, s.refused} {
 		g.Reset()
 	}
 	for _, r := range rs {
@@ -88,7 +92,9 @@ func (s *Server) Observe(rs []engine.Result, interval time.Duration) {
 		s.pending.WithLabelValues(r.Service).Set(float64(r.Pending))
 		s.settling.WithLabelValues(r.Service).Set(float64(len(r.Settling)))
 		s.held.WithLabelValues(r.Service).Set(b2f(r.Held))
-		s.rejected.WithLabelValues(r.Service).Set(float64(len(r.Rejected)))
+		s.rejected.WithLabelValues(r.Service).Set(float64(len(r.Rejected) - r.Refused))
+		s.policies.WithLabelValues(r.Service).Set(float64(len(r.Policies)))
+		s.refused.WithLabelValues(r.Service).Set(float64(r.Refused))
 		s.versions.WithLabelValues(r.Service).Set(b2f(r.Rollout != ""))
 		s.pinned.WithLabelValues(r.Service).Set(float64(len(r.Pinned)))
 		s.gated.WithLabelValues(r.Service).Set(float64(r.Gated))

@@ -19,8 +19,10 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
+	"github.com/twoojoo/openapi-autoroute/internal/policy"
 	"github.com/twoojoo/openapi-autoroute/internal/rollout"
 	"github.com/twoojoo/openapi-autoroute/internal/route"
+	"github.com/twoojoo/openapi-autoroute/internal/spec"
 )
 
 // tick is the time between two cycles of the simulation.
@@ -54,6 +56,12 @@ type sim struct {
 	n        int
 	rnd      *rand.Rand
 	last     Result
+
+	auths  map[string]map[string]string // version -> path -> security
+	armed  map[string]route.Object      // policies the gateway has taken in
+	refuse string                       // the kind of policy it does not accept
+	winner string                       // the route hit chose
+	whole  string                       // the document, when versions are not visible
 }
 
 func newSim(t *testing.T, gate bool, extra ...string) *sim {
@@ -101,6 +109,32 @@ func (s *sim) sync() {
 	for k := range s.routes {
 		s.take(k)
 	}
+	s.judge()
+}
+
+// judge is the gateway taking in the policies that some route uses.
+func (s *sim) judge() {
+	s.armed = map[string]route.Object{}
+	for k, o := range s.objects {
+		used := false
+		for _, r := range s.taken {
+			used = used || o.Used(r)
+		}
+		if !used {
+			continue
+		}
+		o.Accepted, o.Refused = o.Kind != s.refuse, ""
+		if !o.Accepted {
+			o.Refused = "no such secret"
+		}
+		s.objects[k], s.armed[k] = o, o
+	}
+}
+
+// DeletePolicy opens at once the routes that still want it.
+func (s *sim) DeletePolicy(ctx context.Context, o route.Object) error {
+	delete(s.armed, o.Namespace+"/"+o.ID())
+	return s.fake.DeletePolicy(ctx, o)
 }
 
 // take is the gateway taking in one route, or its deletion.
@@ -126,6 +160,7 @@ func (s *sim) crawl(r *rand.Rand, check func()) {
 			s.take(k)
 			check()
 		}
+		s.judge()
 		s.now = s.now.Add(tick)
 	}
 }
@@ -241,10 +276,19 @@ func (s *sim) cycle() Result {
 				}
 			}
 			slices.Sort(ops)
-			return []byte(doc(ops...)), nil
-		}}
+			d := doc(ops...)
+			for path, a := range s.auths[p.version] {
+				d = strings.Replace(d, `"`+path+`":{"get":{`, `"`+path+`":{"get":{"security":`+a+`,`, 1)
+			}
+			return []byte(d), nil
+		},
+		Fetch: func(context.Context, config.Service) ([]byte, error) { return []byte(s.whole), nil }}
 	rs, err := e.Cycle(context.Background(), s.cfg)
-	if err != nil || rs[0].Err != nil {
+	if len(rs) == 0 && err == nil {
+		s.last = Result{}
+		return s.last
+	}
+	if err != nil || rs[0].Err != nil && s.blind == nil {
 		s.t.Fatal(err, rs)
 	}
 	s.last = rs[0]
@@ -288,6 +332,7 @@ func (s *sim) hit(path string) (versions []string, routed bool) {
 			}
 		}
 	}
+	s.winner = best
 	if best == "" {
 		return nil, false
 	}
@@ -379,6 +424,76 @@ func set(paths string) map[string]bool {
 		out[p] = !private
 	}
 	return out
+}
+
+// levels ask more and more of callers.
+var levels = []string{`[]`, `[{"oauth":[]}]`, `[{"oauth":["read"]}]`, `[{"oauth":["read","write"]}]`}
+
+const withAuth = `
+auth:
+  oauth: {jwt: {issuer: "https://id", jwks: {uri: "https://id/jwks"}}}
+  key: {apiKey: {secrets: [{name: keys}]}}
+rateLimits:
+  few: {requests: 5, per: minute, by: user}
+  daily: {requests: 5, per: day, by: user}`
+
+// secure turns authentication on.
+func (s *sim) secure(extra ...string) {
+	c, err := config.Parse([]byte(withAuth + base + svc("a", append(extra, "auth: {enabled: true}")...)))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.cfg, s.auths, s.armed = c, map[string]map[string]string{}, map[string]route.Object{}
+}
+
+// enforced is what the route hit chose asks for, with the policies that the
+// gateway has. A route whose policy is missing asks for nothing.
+func (s *sim) enforced() string {
+	r := s.taken[s.winner]
+	for _, o := range s.armed {
+		if o.Kind == route.SecurityKind && o.Used(r) {
+			return route.LiveGroup(r).Auth
+		}
+	}
+	return ""
+}
+
+func (s *sim) declared(version, path string) string {
+	a, ok := s.auths[version][path]
+	if !ok {
+		return ""
+	}
+	d, err := spec.Parse([]byte(`{"openapi":"3.0.0","paths":{"/x":{"get":{"security":` + a + `}}}}`))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	p, err := policy.New(s.cfg, s.cfg.Services[0]).Resolve(d.Operations[0])
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return p.Auth
+}
+
+// unsettled tells whether versions disagree about callers: the expression of
+// a path also depends on its neighbours.
+func (s *sim) unsettled(path string) bool {
+	seen := map[string]bool{}
+	for _, p := range s.pods {
+		seen[fmt.Sprint(s.auths[p.version])] = true
+	}
+	return len(seen) > 1 && path != "/stable" && path != "/s/{id}"
+}
+
+// asks lists every endpoint with what it wants from callers.
+func (s *sim) asks() string {
+	var out []string
+	for _, r := range s.taken {
+		for _, k := range route.Holds(r) {
+			out = append(out, k+" "+policy.DecodeAuth(route.LiveGroup(r).Auth).Names())
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out, "\n")
 }
 
 func TestRollingUpdate(t *testing.T) {
@@ -565,12 +680,24 @@ func TestRandomReleases(t *testing.T) {
 	for i := range parts {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			t.Parallel()
-			randomReleases(t, i, parts)
+			randomReleases(t, i, parts, false)
 		})
 	}
 }
 
-func randomReleases(t *testing.T, first, step int) {
+// TestRandomPolicies is the same with authentication that changes too: a pod
+// must never get a request that its own document would have stopped.
+func TestRandomPolicies(t *testing.T) {
+	const parts = 8
+	for i := range parts {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			randomReleases(t, i, parts, true)
+		})
+	}
+}
+
+func randomReleases(t *testing.T, first, step int, policies bool) {
 	words := []string{"/a", "/b", "/b/{x}", "/b/c", "/b/d", "/{y}/c", "/e", "/{z}"}
 	requests := []string{"/a", "/b", "/b/c", "/b/d", "/b/zz", "/zz/c", "/e", "/zz", "/stable", "/s/1"}
 	rounds := 240
@@ -586,6 +713,9 @@ func randomReleases(t *testing.T, first, step int) {
 		gate := seed/step%2 == 0
 		s := newSim(t, gate, "maxRemovalPercent: 100")
 		s.late, s.rnd = true, r
+		if policies {
+			s.secure("maxRemovalPercent: 100", fmt.Sprintf("rollout: {readinessGate: %v}", gate))
+		}
 		version := 0
 		mutate := func(old map[string]bool) string {
 			version++
@@ -602,6 +732,18 @@ func randomReleases(t *testing.T, first, step int) {
 				}
 			}
 			s.versions[id] = v
+			if policies {
+				s.auths[id] = map[string]string{}
+				for w := range v {
+					s.auths[id][w] = levels[0]
+					if a, had := s.auths[s.target][w]; had {
+						s.auths[id][w] = a
+					}
+					if w != "/stable" && w != "/s/{id}" && r.Intn(3) == 0 {
+						s.auths[id][w] = levels[r.Intn(len(levels))]
+					}
+				}
+			}
 			return id
 		}
 		s.start(mutate(nil), 3)
@@ -623,6 +765,9 @@ func randomReleases(t *testing.T, first, step int) {
 				if by[q] != same {
 					before[q], by[q] = false, same
 				}
+				if policies && s.unsettled(same) {
+					before[q] = false // rules and expression may change at once
+				}
 				if public && before[q] && !routed {
 					t.Fatalf("seed %d, %s: %s was lost\nversions %v\npinned %v\nroutes %s", seed, when, q, s.versions, s.last.Pinned, s.matches())
 				}
@@ -635,6 +780,10 @@ func randomReleases(t *testing.T, first, step int) {
 					continue
 				}
 				for _, v := range vs {
+					if _, op := s.serve(v, q); policies && !policy.Tighter(s.enforced(), s.declared(v, op)) {
+						t.Fatalf("seed %d, %s: %s reaches %s of %s through %s, which asks %q instead of %q\nversions %v\nauths %v",
+							seed, when, q, op, v, s.winner, s.enforced(), s.declared(v, op), s.versions, s.auths)
+					}
 					if c := s.answer(v, q); c != 200 {
 						t.Fatalf("seed %d, %s: %s gets %d from %s\nversions %v\npinned %v\nroutes %s", seed, when, q, c, v, s.versions, s.last.Pinned, s.matches())
 					}
@@ -727,9 +876,19 @@ func randomReleases(t *testing.T, first, step int) {
 		}
 		fresh := newSim(t, gate, "maxRemovalPercent: 100")
 		fresh.versions = s.versions
+		if policies {
+			fresh.secure("maxRemovalPercent: 100", fmt.Sprintf("rollout: {readinessGate: %v}", gate))
+			fresh.auths = s.auths
+			if len(s.objects) != len(s.last.Policies) {
+				t.Fatalf("seed %d: %d policies, %d wanted", seed, len(s.objects), len(s.last.Policies))
+			}
+		}
 		fresh.start(s.target, 1)
 		if a, b := s.matches(), fresh.matches(); a != b {
 			t.Fatalf("seed %d: history matters:\n%s\n%s", seed, a, b)
+		}
+		if a, b := s.asks(), fresh.asks(); a != b {
+			t.Fatalf("seed %d: history matters for policies:\n%s\n%s", seed, a, b)
 		}
 	}
 	if pinned < rounds/step || releases < rounds/step {

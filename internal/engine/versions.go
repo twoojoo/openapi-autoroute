@@ -14,6 +14,7 @@ import (
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
 	"github.com/twoojoo/openapi-autoroute/internal/expose"
+	"github.com/twoojoo/openapi-autoroute/internal/policy"
 	"github.com/twoojoo/openapi-autoroute/internal/rollout"
 	"github.com/twoojoo/openapi-autoroute/internal/route"
 	"github.com/twoojoo/openapi-autoroute/internal/spec"
@@ -166,8 +167,11 @@ func (e *Engine) readVersions(ctx context.Context, svc config.Service, pods *Pod
 }
 
 // byVersion places each endpoint on the versions that have it.
-func (e *Engine) byVersion(svc config.Service, pods *Pods, prev state.Service, next *state.Service, r *Result) []rollout.Placed {
-	in := rollout.Input{Target: pods.Target, Options: options(svc)}
+func (e *Engine) byVersion(cfg *config.Config, acc *access, pods *Pods, prev state.Service, next *state.Service, r *Result) []rollout.Placed {
+	svc := acc.svc
+	in := rollout.Input{Target: pods.Target, Options: acc.options()}
+	declared := map[string][]state.Op{}
+	var refused []expose.Skipped
 	var names []string
 	coming := false // a version whose document is still to be read
 	var activeOps, hidden []expose.Operation
@@ -189,6 +193,7 @@ func (e *Engine) byVersion(svc config.Service, pods *Pods, prev state.Service, n
 		}
 		if v.ID == pods.Target {
 			r.Warnings = append(r.Warnings, v.warnings...)
+			r.Warnings = append(r.Warnings, ignored(cfg, svc, v.ops)...)
 		}
 		if !v.known {
 			coming = coming || v.Phase == rollout.Starting
@@ -197,15 +202,24 @@ func (e *Engine) byVersion(svc config.Service, pods *Pods, prev state.Service, n
 			}
 			continue
 		}
-		ops := published(svc, v.ops)
+		says := published(svc, v.ops)
+		declared[v.ID] = state.From(says)
+		ops, not := acc.decide(says)
+		if v.Phase == rollout.Active {
+			for _, s := range not {
+				if !slices.Contains(refused, s) {
+					refused = append(refused, s)
+				}
+			}
+		}
 		in.Versions = append(in.Versions, rollout.Version{ID: v.ID, Phase: v.Phase, Ops: ops})
-		for _, o := range ops {
+		for i, o := range ops {
 			if !o.Public {
 				hidden = append(hidden, o)
 			}
 			if k := o.Method + " " + o.Path; v.Phase == rollout.Active && !seen[k] {
 				seen[k] = true
-				activeOps = append(activeOps, o)
+				activeOps = append(activeOps, says[i])
 			}
 		}
 		if v.Phase == rollout.Active {
@@ -238,7 +252,7 @@ func (e *Engine) byVersion(svc config.Service, pods *Pods, prev state.Service, n
 		}
 		opt := in.Options
 		opt.Private = hidden
-		return everywhere(next.Ops, opt, r)
+		return everywhere(next.Ops, acc, opt, r)
 	}
 
 	rem := svc.Removal
@@ -248,7 +262,8 @@ func (e *Engine) byVersion(svc config.Service, pods *Pods, prev state.Service, n
 	var rep state.Report
 	next.Ops, rep = state.Merge(prev.Ops, activeOps, e.Now(), state.Policy{Removal: rem, MaxPercent: *svc.MaxRemovalPercent, Settle: -1})
 	r.Pending, r.Held = rep.Pending, rep.Held
-	for _, o := range state.Operations(next.Ops) {
+	known, _ := acc.decide(state.Operations(next.Ops))
+	for _, o := range known {
 		if !seen[o.Method+" "+o.Path] {
 			in.Lingering = append(in.Lingering, o)
 		}
@@ -262,11 +277,11 @@ func (e *Engine) byVersion(svc config.Service, pods *Pods, prev state.Service, n
 	} else {
 		next.Versions = map[string][]state.Op{}
 		for _, v := range in.Versions {
-			next.Versions[v.ID] = state.From(v.Ops)
+			next.Versions[v.ID] = declared[v.ID]
 		}
 	}
 	placed, skipped := rollout.Compute(in)
-	r.Skipped = skipped
+	r.Skipped = append(refused, skipped...)
 	return placed
 }
 
@@ -292,24 +307,27 @@ func (e *Engine) tooMany(in rollout.Input, ops []expose.Operation, maxPercent in
 	return state.TooMany(gone, public, maxPercent)
 }
 
-// arrange groups the endpoints by destination and builds the routes. An
-// endpoint leaves its old route only when the gateway has taken in the new
-// one. It returns true while something is on its way.
-func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollout.Placed, pods *Pods, ops []state.Op, live []gwv1.HTTPRoute, r *Result) bool {
+// arrange groups the endpoints by destination and policy, and builds the
+// routes. An endpoint leaves its old route only when the gateway has taken in
+// the new one, and enters a route only when the policies of that are in
+// force. It returns true while something is on its way.
+func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollout.Placed, pods *Pods, ops []state.Op, live []gwv1.HTTPRoute, arm *armory, r *Result) bool {
 	kept := map[string]bool{}
 	for _, ep := range r.Endpoints { // without those another service owns
 		kept[route.Key(ep)] = true
 	}
 	at := map[string]map[string]bool{} // group -> endpoint -> taken in
 	shapes := map[string]map[string]bool{}
-	versions := map[string][]string{"": nil}
+	about := map[string]route.Group{"": {}}
+	byName := map[string]gwv1.HTTPRoute{}
 	for _, l := range live {
 		if l.Namespace != svc.Namespace || route.IsDeny(l) {
 			continue
 		}
-		vs := route.Versions(l)
-		g := strings.Join(vs, "+")
-		versions[g] = vs
+		byName[l.Name] = l
+		group := route.LiveGroup(l)
+		g := group.Key()
+		about[g] = group
 		if at[g] == nil {
 			at[g], shapes[g] = map[string]bool{}, map[string]bool{}
 		}
@@ -331,11 +349,11 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 	}
 	serving := map[string]bool{}
 	available := func(g string) bool {
-		if ok, done := serving[g]; done || g == "" {
-			return ok || g == ""
+		if ok, done := serving[g]; done || len(about[g].Versions) == 0 {
+			return ok || len(about[g].Versions) == 0
 		}
 		all := true
-		for _, id := range versions[g] {
+		for _, id := range about[g].Versions {
 			ok, err := e.Cluster.EnsureService(ctx, svc, byID[id])
 			if err != nil {
 				r.Err = errors.Join(r.Err, fmt.Errorf("service for version %s: %w", id, err))
@@ -359,50 +377,78 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 		}
 		groups[g][route.Key(ep)] = ep
 	}
+	active := func(g string) bool { // some pod can answer
+		vs := about[g].Versions
+		return len(vs) == 0 || slices.ContainsFunc(vs, func(id string) bool { return byID[id].Phase == rollout.Active })
+	}
 	waiting := false
+	old := sortedKeys(at)
+	parked := map[string]route.Group{}
 	for _, p := range placed {
 		k := route.Key(p.Endpoint)
 		if !kept[k] {
 			continue
 		}
-		g := strings.Join(p.Versions, "+")
-		versions[g] = p.Versions
+		group := route.GroupOf(p.Versions, p.Policy)
+		g, id := group.Key(), group.Policy()
+		about[g] = group
+		policies := arm.ready(ctx, p.Policy)
+		if !policies.ready {
+			r.arming = true
+			all := route.GroupOf(nil, p.Policy)
+			parked[all.Key()] = all
+		}
 		// Where it already is it stays: addresses are known from another
 		// watch, which may be ahead of the pods.
-		if _, there := at[g][k]; available(g) || there {
+		if _, there := at[g][k]; policies.ready && available(g) || there {
 			put(g, p.Endpoint)
 			if at[g][k] {
 				continue
 			}
 		}
 		waiting = true
-		for _, h := range sortedKeys(at) {
+		for _, h := range old {
 			if h == g {
 				continue
+			}
+			if was := about[h].Auth; policies.refused != "" && was != p.Policy.Auth && policy.Tighter(p.Policy.Auth, was) {
+				continue // nobody may stay in by the old rules for good
 			}
 			if _, there := at[h][k]; !there {
 				// The expression may have changed on the way. The old route
 				// then gets the new one, if its pods can answer.
-				fits := p.Anywhere || h != "" && !slices.ContainsFunc(versions[h], func(id string) bool {
+				fits := p.Anywhere || len(about[h].Versions) > 0 && !slices.ContainsFunc(about[h].Versions, func(id string) bool {
 					return byID[id].Phase == rollout.Active && !slices.Contains(p.Versions, id)
 				})
+				// Under rules that ask less it would be open to more requests
+				// than before: better a short gap.
+				if about[h].Policy() != id && !policy.Tighter(about[h].Auth, p.Policy.Auth) {
+					continue
+				}
 				if !fits || !shapes[h][expose.Shape(p.Template)] {
 					continue
 				}
 			}
 			// An old route that leads nowhere is not worth keeping.
-			if h == "" || slices.ContainsFunc(versions[h], func(id string) bool { return byID[id].Phase == rollout.Active }) {
+			if active(h) {
 				put(h, p.Endpoint)
 			}
 		}
-		if p.Anywhere {
-			put("", p.Endpoint) // as good as its place, for now
+		if p.Anywhere && policies.ready { // as good as its place, for now
+			all := route.GroupOf(nil, p.Policy)
+			about[all.Key()] = all
+			put(all.Key(), p.Endpoint)
 		}
 	}
 	for _, g := range slices.Sorted(maps.Keys(groups)) {
 		eps := slices.Collect(maps.Values(groups[g]))
 		expose.Sort(eps)
-		r.Routes = append(r.Routes, route.Build(svc, e.Instance, versions[g], eps, ops, live)...)
+		r.Routes = append(r.Routes, route.Build(svc, e.Instance, about[g], eps, ops, byName)...)
+	}
+	for _, g := range slices.Sorted(maps.Keys(parked)) {
+		if len(groups[g]) == 0 {
+			r.Routes = append(r.Routes, route.Park(svc, e.Instance, parked[g]))
+		}
 	}
 	return waiting
 }
@@ -415,7 +461,7 @@ func (e *Engine) finish(ctx context.Context, svc config.Service, pods *Pods, liv
 			r.Again = d
 		}
 	}
-	half := waiting && pods != nil
+	half := waiting && pods != nil || r.arming
 	if held := e.Memory.lasting(svc.Name+" half way", half, now); half && held < patience {
 		again(soon)
 	}
@@ -457,7 +503,7 @@ func (e *Engine) finish(ctx context.Context, svc config.Service, pods *Pods, liv
 		case !v.known && v.err != nil:
 			why = "document not usable: " + v.err.Error()
 		case len(r.Rejected) > 0:
-			why = "the gateway refused a route: " + r.Rejected[0]
+			why = "the gateway refused a route or a policy: " + r.Rejected[0]
 		case r.Err != nil:
 			why = "routes not written: " + r.Err.Error()
 		}

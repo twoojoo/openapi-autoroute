@@ -6,7 +6,11 @@
 {{- $versions := false }}
 {{- $gate := false }}
 {{- $defaults := .Values.config.defaults | default dict }}
+{{- $auth := dig "cors" false $defaults | not | not }}
+{{- $auth = or $auth (dig "auth" "enabled" false $defaults) }}
+{{- $limits := not (empty .Values.config.rateLimits) }}
 {{- range .Values.config.services }}
+{{- if or .cors (dig "auth" "enabled" false .) }}{{ $auth = true }}{{ end }}
 {{- $namespaces = append $namespaces .namespace }}
 {{- if .denyPrefixes }}{{ $deny = true }}{{ end }}
 {{- if and (hasKey (.spec | default dict) "path") (dig "rollout" "byVersion" (dig "rollout" "byVersion" true $defaults) .) }}
@@ -64,6 +68,12 @@ rules:
     resources: [httproutefilters]
     verbs: [get, create, patch]
   {{- end }}
+  {{- if or $auth $limits }}
+  # config: auth, cors, rateLimits. Secrets are only named, never read.
+  - apiGroups: [gateway.envoyproxy.io]
+    resources: [securitypolicies, backendtrafficpolicies]
+    verbs: [get, list, watch, create, patch, delete]
+  {{- end }}
   {{- if $versions }}
   # config: rollout.byVersion
   - apiGroups: [""]
@@ -110,6 +120,11 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes]
     verbs: [list]
+  {{- if $auth }}
+  - apiGroups: [gateway.envoyproxy.io]
+    resources: [securitypolicies]
+    verbs: [list]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

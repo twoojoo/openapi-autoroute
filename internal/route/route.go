@@ -16,6 +16,7 @@ import (
 
 	"github.com/twoojoo/openapi-autoroute/internal/config"
 	"github.com/twoojoo/openapi-autoroute/internal/expose"
+	"github.com/twoojoo/openapi-autoroute/internal/policy"
 	"github.com/twoojoo/openapi-autoroute/internal/state"
 )
 
@@ -40,6 +41,9 @@ const (
 type content struct {
 	// Versions is empty on the routes to the service itself.
 	Versions []string `json:"versions,omitempty"`
+	AuthID   string   `json:"authID,omitempty"`
+	LimitID  string   `json:"limitID,omitempty"`
+	Auth     string   `json:"auth,omitempty"`
 	// Templates are path shapes: renaming a parameter moves nothing.
 	Templates []string   `json:"templates"`
 	Ops       []state.Op `json:"ops,omitempty"`
@@ -71,14 +75,14 @@ func Timeout(t config.Timeouts) string {
 // require. A path stays on the route it already is on: moving it would leave
 // it unrouted between the two updates.
 //
-// With versions, the endpoints go only to the pods of those.
-func Build(svc config.Service, instance string, versions []string, eps []expose.Endpoint, ops []state.Op, live []gwv1.HTTPRoute) []gwv1.HTTPRoute {
+// The endpoints go only to the pods of the versions of the group, if any.
+func Build(svc config.Service, instance string, g Group, eps []expose.Endpoint, ops []state.Op, live map[string]gwv1.HTTPRoute) []gwv1.HTTPRoute {
 	units := map[string][]expose.Endpoint{}
 	for _, e := range eps {
 		shape := expose.Shape(e.Template)
 		units[shape] = append(units[shape], e)
 	}
-	base := baseName(svc.Name, versions)
+	base := g.base(svc.Name)
 	templates := make([]string, 0, len(units))
 	for t := range units {
 		templates = append(templates, t)
@@ -96,14 +100,13 @@ func Build(svc config.Service, instance string, versions []string, eps []expose.
 		return true
 	}
 	for n := range len(live) + 1 {
-		for _, l := range live {
-			if l.Namespace != svc.Namespace || l.Name != fmt.Sprintf("%s-%d", base, n) {
-				continue
-			}
-			for _, t := range read(l).Templates {
-				if _, done := shard[t]; !done && len(units[t]) > 0 {
-					place(t, n)
-				}
+		l, ok := live[fmt.Sprintf("%s-%d", base, n)]
+		if !ok && n > len(templates) {
+			break // numbers have gaps only where paths went away
+		}
+		for _, t := range read(l).Templates {
+			if _, done := shard[t]; !done && len(units[t]) > 0 {
+				place(t, n)
 			}
 		}
 	}
@@ -129,13 +132,13 @@ func Build(svc config.Service, instance string, versions []string, eps []expose.
 	}
 	var out []gwv1.HTTPRoute
 	for n, ts := range byShard {
-		c := content{Versions: versions, Templates: ts}
+		c := content{Versions: g.Versions, AuthID: g.AuthID, LimitID: g.LimitID, Auth: g.Auth, Templates: ts}
 		var placed []expose.Endpoint
 		for _, t := range ts {
 			placed = append(placed, units[t]...)
 			c.Ops = append(c.Ops, opsOf[t]...)
 		}
-		out = append(out, build(svc, instance, fmt.Sprintf("%s-%d", base, n), placed, c))
+		out = append(out, build(svc, instance, fmt.Sprintf("%s-%d", base, n), placed, g, c))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -193,7 +196,7 @@ func Deny(svc config.Service, instance string) []gwv1.HTTPRoute {
 	for _, p := range svc.DenyPrefixes {
 		denied = append(denied, expose.Endpoint{Type: expose.Prefix, Value: p})
 	}
-	r := build(svc, instance, DenyName(svc.Name), denied, content{})
+	r := build(svc, instance, DenyName(svc.Name), denied, Group{}, content{})
 	for i := range r.Spec.Rules {
 		r.Spec.Rules[i].BackendRefs = nil
 		r.Spec.Rules[i].Filters = []gwv1.HTTPRouteFilter{{
@@ -209,13 +212,13 @@ func Deny(svc config.Service, instance string) []gwv1.HTTPRoute {
 // IsDeny tells whether a route was built by Deny.
 func IsDeny(r gwv1.HTTPRoute) bool { return r.Name == DenyName(r.Labels[ServiceLabel]) }
 
-func build(svc config.Service, instance, name string, eps []expose.Endpoint, c content) gwv1.HTTPRoute {
+func build(svc config.Service, instance, name string, eps []expose.Endpoint, g Group, c content) gwv1.HTTPRoute {
 	raw, _ := json.Marshal(c)
 	r := gwv1.HTTPRoute{
 		TypeMeta: metav1.TypeMeta{APIVersion: gwv1.GroupVersion.String(), Kind: "HTTPRoute"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: svc.Namespace,
-			Labels:      Labels(instance, svc.Name),
+			Labels:      g.labels(instance, svc.Name),
 			Annotations: map[string]string{ContentAnnotation: string(raw)},
 		},
 	}
@@ -252,13 +255,19 @@ func build(svc config.Service, instance, name string, eps []expose.Endpoint, c c
 			Weight: ptr(int32(1)),
 		}})
 	}
+	// Where the gateway does not tell who is calling, nobody else may.
+	var filters []gwv1.HTTPRouteFilter
+	if *svc.Auth.Enabled && policy.DecodeAuth(g.Auth).User() != policy.UserHeader && name != DenyName(svc.Name) {
+		filters = []gwv1.HTTPRouteFilter{{Type: gwv1.HTTPRouteFilterRequestHeaderModifier,
+			RequestHeaderModifier: &gwv1.HTTPHeaderFilter{Remove: []string{policy.UserHeader}}}}
+	}
 	byTimeout := map[string][]gwv1.HTTPRouteMatch{}
 	for _, e := range eps {
 		byTimeout[e.Timeout] = append(byTimeout[e.Timeout], toMatch(e))
 	}
 	for _, t := range slices.Sorted(maps.Keys(byTimeout)) {
 		for matches := range slices.Chunk(byTimeout[t], matchesPerRule) {
-			rule := gwv1.HTTPRouteRule{Matches: matches, BackendRefs: backends}
+			rule := gwv1.HTTPRouteRule{Matches: matches, BackendRefs: backends, Filters: filters}
 			if t != "" {
 				rule.Timeouts = &gwv1.HTTPRouteTimeouts{Request: ptr(gwv1.Duration(t))}
 			}

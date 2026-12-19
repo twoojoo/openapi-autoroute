@@ -41,13 +41,15 @@ var (
 )
 
 type Cluster struct {
-	dyn       dynamic.Interface
-	core      kubernetes.Interface
-	watcher   kubernetes.Interface // like core, for long requests; core when nil
-	namespace string               // where the state lives
-	instance  string
-	versions  map[string]string // resourceVersion of each state, for safe updates
-	watch     *watches
+	dyn     dynamic.Interface
+	core    kubernetes.Interface
+	watcher kubernetes.Interface // like core, for long requests; core when nil
+	// dynWatcher is the same for dyn.
+	dynWatcher dynamic.Interface
+	namespace  string // where the state lives
+	instance   string
+	versions   map[string]string // resourceVersion of each state, for safe updates
+	watch      *watches
 }
 
 // Config uses the given kubeconfig, or the pod's service account when it
@@ -90,7 +92,11 @@ func New(cfg *rest.Config, namespace, instance string) (*Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Cluster{dyn: dyn, core: core, watcher: watcher, namespace: namespace, instance: instance, versions: map[string]string{}, watch: newWatches()}, nil
+	dynWatcher, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Cluster{dyn: dyn, core: core, watcher: watcher, dynWatcher: dynWatcher, namespace: namespace, instance: instance, versions: map[string]string{}, watch: newWatches()}, nil
 }
 
 func (c *Cluster) owned() labels.Set {

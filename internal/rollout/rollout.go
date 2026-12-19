@@ -56,9 +56,72 @@ type Placed struct {
 type version struct {
 	Version
 	byKey map[string]expose.Operation
+	// auth is what the version itself asks, by key.
+	auth map[string]string
 }
 
 func key(o expose.Operation) string { return o.Method + " " + expose.Shape(o.Path) }
+
+// unify gives each endpoint one policy for all versions, as a gateway can only
+// have one. What asks more of callers applies with the first ready pod. What
+// asks less, or something else, waits until the old pods are gone: they may
+// count on the gateway. It returns false when there are no policies.
+func unify(present []version, target string, tighter func(a, b string) bool) bool {
+	any := false
+	for _, v := range present {
+		for _, o := range v.Ops {
+			any = any || o.Policy != expose.Policy{}
+		}
+	}
+	if !any {
+		return false
+	}
+	agreed := map[string]expose.Policy{}
+	newest := map[string]expose.Policy{}
+	ordered := slices.Clone(present)
+	slices.SortStableFunc(ordered, func(a, b version) int { // the target comes last
+		if (a.ID == target) != (b.ID == target) {
+			if a.ID == target {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	for _, v := range ordered {
+		if v.Phase == Starting {
+			continue
+		}
+		for k, o := range v.byKey {
+			if !o.Public {
+				continue
+			}
+			if p, ok := agreed[k]; !ok || tighter(o.Policy.Auth, p.Auth) {
+				agreed[k] = o.Policy
+			}
+			newest[k] = o.Policy
+		}
+	}
+	for i := range present {
+		v := &present[i]
+		v.auth = map[string]string{}
+		apply := func(o *expose.Operation) {
+			if p, ok := agreed[key(*o)]; ok && o.Public {
+				o.Policy = expose.Policy{Auth: p.Auth, CORS: p.CORS, Limit: newest[key(*o)].Limit, Counter: newest[key(*o)].Counter}
+			}
+		}
+		for k, o := range v.byKey {
+			v.auth[k] = o.Policy.Auth
+			apply(&o)
+			v.byKey[k] = o
+		}
+		v.Ops = slices.Clone(v.Ops)
+		for j := range v.Ops {
+			apply(&v.Ops[j])
+		}
+	}
+	return true
+}
 
 // Compute places every public endpoint.
 func Compute(in Input) ([]Placed, []expose.Skipped) {
@@ -110,6 +173,8 @@ func Compute(in Input) ([]Placed, []expose.Skipped) {
 		others = append(others, private[k])
 	}
 
+	policies := unify(present, in.Target, in.Options.Tighter)
+
 	type dest struct {
 		Placed
 		to map[string]bool
@@ -130,6 +195,17 @@ func Compute(in Input) ([]Placed, []expose.Skipped) {
 		shared := own
 		if len(present) > 1 {
 			shared.Private = others
+			for _, w := range present {
+				if !policies {
+					break
+				}
+				for _, o := range w.Ops {
+					o.Public = w.byKey[key(o)].Public && !closed(key(o))
+					if o.Public {
+						shared.Public = append(shared.Public, o)
+					}
+				}
+			}
 		}
 		// With the private paths of every version carved out, the expression is
 		// the same in all of them and traffic keeps spreading over all pods.
@@ -139,7 +215,10 @@ func Compute(in Input) ([]Placed, []expose.Skipped) {
 				to, all, anywhere := map[string]bool{v.ID: true}, true, true
 				for _, w := range present {
 					o, has := w.byKey[key(e.Operation)]
-					ok := has && o.Public && expose.Accepts(o, e.Operation, own.ParamPatterns) && (!alone || w.ID == v.ID)
+					// A version about to start must not get requests its
+					// own rules would have stopped.
+					early := w.auth[key(e.Operation)] != o.Policy.Auth && in.Options.Tighter(w.auth[key(e.Operation)], o.Policy.Auth)
+					ok := has && o.Public && !early && expose.Accepts(o, e.Operation, own.ParamPatterns) && (!alone || w.ID == v.ID)
 					all = all && ok
 					if w.Phase == Active {
 						anywhere = anywhere && ok
