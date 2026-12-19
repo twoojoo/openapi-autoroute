@@ -168,6 +168,7 @@ func TestPolicies(t *testing.T) {
 		{"basic: {secret: {name: staff}}", "", "exactly one of jwt"},
 		{"port: 80}}}", "port: 80}, protocol: grpc, path: /x}}", "only for http"},
 		{`["https://app.example.com"]`, `["*"]`, "not allowed for every origin"},
+		{"clientID: me", "clientID: me, tokenEndpoint: https://id/t", "go together"},
 		{"login:", "none:", "not a valid name"},
 		{"enabled: false}", "enabled: false}, rules: [{path: /x, auth: oauth}]", "needs auth.enabled"},
 	} {

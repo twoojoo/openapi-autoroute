@@ -116,12 +116,13 @@ func (s *sim) sync() {
 func (s *sim) judge() {
 	s.armed = map[string]route.Object{}
 	for k, o := range s.objects {
+		s.armed[k] = o // known, for any route that comes
 		used := false
 		for _, r := range s.taken {
 			used = used || o.Used(r)
 		}
 		if !used {
-			continue
+			continue // the gateway says nothing about those
 		}
 		o.Accepted, o.Refused = o.Kind != s.refuse, ""
 		if !o.Accepted {
@@ -318,6 +319,9 @@ func (s *sim) hit(path string) (versions []string, routed bool) {
 	for k, r := range s.taken {
 		for _, m := range route.Holds(r) {
 			f := strings.SplitN(m, " ", 3)
+			if f[0] == "OPTIONS" {
+				continue // preflights, not what is asked here
+			}
 			var c []int
 			switch {
 			case f[1] == "Exact" && f[2] == path:
@@ -437,12 +441,15 @@ rateLimits:
   few: {requests: 5, per: minute, by: user}
   daily: {requests: 5, per: day, by: user}`
 
+var yes = true
+
 // secure turns authentication on.
 func (s *sim) secure(extra ...string) {
 	c, err := config.Parse([]byte(withAuth + base + svc("a", append(extra, "auth: {enabled: true}")...)))
 	if err != nil {
 		s.t.Fatal(err)
 	}
+	c.Services[0].Preflight = &yes
 	s.cfg, s.auths, s.armed = c, map[string]map[string]string{}, map[string]route.Object{}
 }
 
@@ -456,6 +463,16 @@ func (s *sim) enforced() string {
 		}
 	}
 	return ""
+}
+
+// limited tells whether the gateway counts requests on the route hit chose.
+func (s *sim) limited() bool {
+	for _, o := range s.armed {
+		if o.Kind == route.TrafficKind && o.Used(s.taken[s.winner]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *sim) declared(version, path string) string {
@@ -704,6 +721,9 @@ func randomReleases(t *testing.T, first, step int, policies bool) {
 	if testing.Short() {
 		rounds = 24
 	}
+	if policies {
+		rounds /= 2 // twice as slow
+	}
 	if n, err := strconv.Atoi(os.Getenv("ROUNDS")); err == nil {
 		rounds = n
 	}
@@ -714,7 +734,7 @@ func randomReleases(t *testing.T, first, step int, policies bool) {
 		s := newSim(t, gate, "maxRemovalPercent: 100")
 		s.late, s.rnd = true, r
 		if policies {
-			s.secure("maxRemovalPercent: 100", fmt.Sprintf("rollout: {readinessGate: %v}", gate))
+			s.secure("maxRemovalPercent: 100", "rateLimit: daily", fmt.Sprintf("rollout: {readinessGate: %v}", gate))
 		}
 		version := 0
 		mutate := func(old map[string]bool) string {
@@ -734,7 +754,7 @@ func randomReleases(t *testing.T, first, step int, policies bool) {
 			s.versions[id] = v
 			if policies {
 				s.auths[id] = map[string]string{}
-				for w := range v {
+				for _, w := range slices.Sorted(maps.Keys(v)) {
 					s.auths[id][w] = levels[0]
 					if a, had := s.auths[s.target][w]; had {
 						s.auths[id][w] = a
@@ -778,6 +798,9 @@ func randomReleases(t *testing.T, first, step int, policies bool) {
 				}
 				if !strict && !stable || !routed {
 					continue
+				}
+				if policies && len(vs) > 0 && !s.limited() {
+					t.Fatalf("seed %d, %s: nobody counts %s on %s", seed, when, q, s.winner)
 				}
 				for _, v := range vs {
 					if _, op := s.serve(v, q); policies && !policy.Tighter(s.enforced(), s.declared(v, op)) {
@@ -876,8 +899,14 @@ func randomReleases(t *testing.T, first, step int, policies bool) {
 		}
 		fresh := newSim(t, gate, "maxRemovalPercent: 100")
 		fresh.versions = s.versions
+		if writes := s.writes; policies {
+			s.pass(10 * time.Second)
+			if s.writes != writes {
+				t.Fatalf("seed %d: still writing after a long calm", seed)
+			}
+		}
 		if policies {
-			fresh.secure("maxRemovalPercent: 100", fmt.Sprintf("rollout: {readinessGate: %v}", gate))
+			fresh.secure("maxRemovalPercent: 100", "rateLimit: daily", fmt.Sprintf("rollout: {readinessGate: %v}", gate))
 			fresh.auths = s.auths
 			if len(s.objects) != len(s.last.Policies) {
 				t.Fatalf("seed %d: %d policies, %d wanted", seed, len(s.objects), len(s.last.Policies))

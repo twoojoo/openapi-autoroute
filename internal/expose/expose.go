@@ -330,7 +330,14 @@ func Resolve(ops []Operation, opt Options) ([]Resolved, []Skipped) {
 					if b.policy.Auth == o.Policy.Auth && b.policy.Limit == o.Policy.Limit {
 						continue
 					}
-					b.soft = b.policy.Auth == o.Policy.Auth || opt.Tighter(o.Policy.Auth, b.policy.Auth)
+					same := b.policy.Auth == o.Policy.Auth
+					b.soft = same || opt.Tighter(o.Policy.Auth, b.policy.Auth)
+					// Where two templates cross, as /a/{x} and /{y}/b do, one
+					// has to step aside, not both: the more open one, or else
+					// the one most routers would not choose.
+					if b.soft && crosses(b.segs, o.segs) && (!same || literals(o.segs) > literals(b.segs)) {
+						continue
+					}
 				}
 				relevant = append(relevant, b)
 			}
@@ -346,7 +353,13 @@ func Resolve(ops []Operation, opt Options) ([]Resolved, []Skipped) {
 			typ, value, err = match(o.Method, o.segs, hard)
 		}
 		if err != nil {
-			skipped = append(skipped, Skipped{o.Method, o.Path, err.Error()})
+			why := err.Error()
+			if protected {
+				if _, _, plain := match(o.Method, o.segs, withoutPolicies(relevant)); plain == nil {
+					why += ": here a path with another policy counts as private"
+				}
+			}
+			skipped = append(skipped, Skipped{o.Method, o.Path, why})
 			continue
 		}
 		out = append(out, Resolved{o.Operation, typ, value})
@@ -356,6 +369,36 @@ func Resolve(ops []Operation, opt Options) ([]Resolved, []Skipped) {
 		return a.Template+" "+a.Method < b.Template+" "+b.Method
 	})
 	return out, skipped
+}
+
+// crosses tells whether segs has a literal where other, which it
+// overlaps, has a parameter.
+func crosses(other, segs []segment) bool {
+	_, hit, err := overlap(other, blocker{segs: segs})
+	return hit || err != nil
+}
+
+// literals orders templates the way routers do: text wins, from the left.
+func literals(segs []segment) string {
+	out := ""
+	for _, s := range segs {
+		if s.isLiteral() {
+			out += "1"
+		} else {
+			out += "0"
+		}
+	}
+	return out
+}
+
+func withoutPolicies(in []blocker) []blocker {
+	var out []blocker
+	for _, b := range in {
+		if b.policy == nil && b.fence == "" {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func pattern(name, path string) blocker {

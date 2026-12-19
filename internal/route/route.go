@@ -257,9 +257,9 @@ func build(svc config.Service, instance, name string, eps []expose.Endpoint, g G
 	}
 	// Where the gateway does not tell who is calling, nobody else may.
 	var filters []gwv1.HTTPRouteFilter
-	if *svc.Auth.Enabled && policy.DecodeAuth(g.Auth).User() != policy.UserHeader && name != DenyName(svc.Name) {
+	if forged := policy.DecodeAuth(g.Auth).Forged(); *svc.Auth.Enabled && len(forged) > 0 && name != DenyName(svc.Name) {
 		filters = []gwv1.HTTPRouteFilter{{Type: gwv1.HTTPRouteFilterRequestHeaderModifier,
-			RequestHeaderModifier: &gwv1.HTTPHeaderFilter{Remove: []string{policy.UserHeader}}}}
+			RequestHeaderModifier: &gwv1.HTTPHeaderFilter{Remove: forged}}}
 	}
 	byTimeout := map[string][]gwv1.HTTPRouteMatch{}
 	for _, e := range eps {

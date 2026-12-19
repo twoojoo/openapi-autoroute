@@ -68,9 +68,9 @@ func TestSecurityPolicies(t *testing.T) {
 			`"localJWKS":{"type":"ValueRef","valueRef":{"group":"","kind":"ConfigMap","name":"keys"}}`,
 			`"extractFrom":{"headers":[{"name":"X-Token"}]}`,
 		}, "iss\""},
-		{`[{"key":[]}]`, []string{`"apiKeyAuth":{"credentialRefs":[{"group":"","kind":"Secret","name":"keys"}],"extractFrom":[{"headers":["X-API-Key"]}],"forwardClientIDHeader":"X-Autoroute-User","sanitize":true}`}, "jwt"},
+		{`[{"key":[]}]`, []string{`"apiKeyAuth":{"credentialRefs":[{"group":"","kind":"Secret","name":"keys"}],"extractFrom":[{"headers":["X-API-Key"]}],"forwardClientIDHeader":"X-Autoroute-Client","sanitize":true}`}, "jwt"},
 		{`[{"ask":[]}]`, []string{`"extAuth":{"failOpen":false,"http":{"backendRefs":[{"group":"","kind":"Service","name":"authz","port":80}],"headersToBackend":["X-User"],"path":"/check"},"timeout":"1500ms"}`}, "jwt"},
-		{`[{"staff":[]}]`, []string{`"basicAuth":{"forwardUsernameHeader":"X-Autoroute-User","users":{"group":"","kind":"Secret","name":"staff"}}`}, "jwt"},
+		{`[{"staff":[]}]`, []string{`"basicAuth":{"forwardUsernameHeader":"X-Autoroute-Login","users":{"group":"","kind":"Secret","name":"staff"}}`}, "jwt"},
 		{`[{"login":[]}]`, []string{`"redirectURL":"%REQ(x-forwarded-proto)%://%REQ(:authority)%/oauth2/a/callback"`, `"logoutPath":"/oauth2/a/logout"`}, "jwt"},
 	} {
 		_, got := policySpecs(t, tt.security, "none")
@@ -87,8 +87,8 @@ func TestSecurityPolicies(t *testing.T) {
 
 func TestTrafficPolicies(t *testing.T) {
 	p, got := policySpecs(t, `[{"key":[]}]`, "user")
-	if want := `"rules":[{"clientSelectors":[{"headers":[{"name":"X-Autoroute-User","type":"Distinct"}]}],"limit":{"requests":100,"unit":"Minute"},"shared":false},` +
-		`{"clientSelectors":[{"headers":[{"invert":true,"name":"X-Autoroute-User","type":"RegularExpression","value":".+"}]}],"limit":{"requests":100,"unit":"Minute"},"shared":false}]`; !strings.Contains(got[TrafficKind], want) {
+	if want := `"rules":[{"clientSelectors":[{"headers":[{"name":"X-Autoroute-Client","type":"Distinct"}]}],"limit":{"requests":100,"unit":"Minute"},"shared":false},` +
+		`{"clientSelectors":[{"headers":[{"invert":true,"name":"X-Autoroute-Client","type":"RegularExpression","value":".+"}]}],"limit":{"requests":100,"unit":"Minute"},"shared":false}]`; !strings.Contains(got[TrafficKind], want) {
 		t.Errorf("%s", got[TrafficKind])
 	}
 	q, got := policySpecs(t, `[]`, "mixed")

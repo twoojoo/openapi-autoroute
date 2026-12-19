@@ -270,10 +270,10 @@ func security(p expose.Policy) object {
 			secrets = append(secrets, secret(s))
 		}
 		out["apiKeyAuth"] = object{"credentialRefs": secrets, "extractFrom": []object{from},
-			"forwardClientIDHeader": policy.UserHeader, "sanitize": !k.Forward}
+			"forwardClientIDHeader": policy.ClientHeader, "sanitize": !k.Forward}
 	}
 	if b := a.Basic; b != nil {
-		out["basicAuth"] = object{"users": secret(b.Secret), "forwardUsernameHeader": policy.UserHeader}
+		out["basicAuth"] = object{"users": secret(b.Secret), "forwardUsernameHeader": policy.LoginHeader}
 	}
 	if x := a.External; x != nil {
 		ref := object{"group": "", "kind": "Service", "name": x.Service.Name, "port": x.Service.Port}
@@ -301,7 +301,11 @@ func security(p expose.Policy) object {
 		out["extAuth"] = v
 	}
 	if o := a.OIDC; o != nil {
-		v := object{"provider": object{"issuer": o.Issuer}, "clientID": o.ClientID, "clientSecret": secret(o.ClientSecret),
+		idp := object{"issuer": o.Issuer}
+		if o.TokenEndpoint != "" {
+			idp["authorizationEndpoint"], idp["tokenEndpoint"] = o.AuthorizationEndpoint, o.TokenEndpoint
+		}
+		v := object{"provider": idp, "clientID": o.ClientID, "clientSecret": secret(o.ClientSecret),
 			"redirectURL": "%REQ(x-forwarded-proto)%://%REQ(:authority)%" + o.CallbackPath, "logoutPath": o.LogoutPath,
 			"forwardAccessToken": o.ForwardToken}
 		if len(o.Scopes) > 0 {

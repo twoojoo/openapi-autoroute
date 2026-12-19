@@ -3,6 +3,7 @@
 K3S=${K3S:-rancher/k3s:v1.34.1-k3s1}
 EG=${EG:-v1.7.0}
 NODE=${NODE:-openapi-autoroute-e2e}
+[ -n "${EG_ARGS+x}" ] || EG_ARGS=()
 DEV=$PWD/.dev; mkdir -p "$DEV"
 export KUBECONFIG=$DEV/$NODE.kubeconfig
 IMG=openapi-autoroute:e2e APP=openapi-autoroute-app:e2e
@@ -22,22 +23,25 @@ build() { # name, package
   printf 'FROM scratch\nCOPY app /app\nUSER 65532:65532\nENTRYPOINT ["/app"]\n' | docker build -q -t "$1" -f - "$d" >/dev/null
   rm -rf "$d"
 }
-build $IMG ./cmd/openapi-autoroute & build $APP ./test/e2e/app & wait
+[ -n "${BUILT:-}" ] || { build $IMG ./cmd/openapi-autoroute & build $APP ./test/e2e/app & wait; }
 
 step "cluster"
 if ! docker inspect $NODE >/dev/null 2>&1; then
-  docker run -d --name $NODE --privileged --tmpfs /run --tmpfs /var/run "$K3S" server \
+  # No search domain from the host: some answer for every name there is, and
+  # Envoy would take that for the address of its rate limit service.
+  docker run -d --name $NODE --privileged --dns-search . --tmpfs /run --tmpfs /var/run "$K3S" server \
     --disable=traefik,servicelb,metrics-server --tls-san=0.0.0.0 >/dev/null
 fi
 IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $NODE)
 until docker exec $NODE test -s /etc/rancher/k3s/k3s.yaml; do sleep 1; done
 (umask 077; docker exec $NODE cat /etc/rancher/k3s/k3s.yaml | sed "s/127.0.0.1/$IP/" > "$KUBECONFIG")
 until kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 1; done
-docker save $IMG $APP | docker exec -i $NODE ctr -n k8s.io images import - >/dev/null
+# shellcheck disable=SC2086
+docker save $IMG $APP ${IMAGES:-} | docker exec -i $NODE ctr -n k8s.io images import - >/dev/null
 
 step "envoy gateway $EG"
 helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --version "$EG" \
-  -n envoy-gateway-system --create-namespace --wait --timeout 5m >/dev/null
+  -n envoy-gateway-system --create-namespace "${EG_ARGS[@]}" --wait --timeout 5m >/dev/null
 kubectl apply -f test/e2e/manifests.yaml >/dev/null
 kubectl -n shop rollout status deploy/orders deploy/catalog --timeout=2m >/dev/null
 kubectl -n gateways wait gateway/public --for=condition=Accepted --timeout=2m >/dev/null

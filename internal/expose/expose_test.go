@@ -404,6 +404,7 @@ func TestPoliciesAreKeptApart(t *testing.T) {
 		{"the other way round nothing is at stake", opposite, Options{}, []string{"/y/2020"}, []string{"/y/2021"}, 0},
 		{"another version", guarded("/o/{id}"), Options{Public: guarded("!/o/export")}, []string{"/o/1"}, []string{"/o/Export"}, 0},
 		{"a rule", guarded("/{x}/list"), Options{Fences: []Fence{{Path: "/admin/**"}}}, []string{"/b/list"}, []string{"/admin/list", "/Admin/list"}, 0},
+		{"templates that cross", guarded("/b/{x}", "!/{y}/c"), Options{}, []string{"/b/1"}, []string{"/b/c", "/x/c"}, 0},
 		{"limits", limits, Options{}, []string{"/a/1", "/a/b"}, []string{"/a/B"}, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -461,7 +462,11 @@ func TestNoWayAroundAPolicy(t *testing.T) {
 		}
 		ops := guarded(paths...)
 		clear(cache)
-		eps, _ := Build(ops, Options{Tighter: tighter})
+		eps, skipped := Build(ops, Options{Tighter: tighter})
+		missing := map[string]bool{}
+		for _, s := range skipped {
+			missing[s.Template] = true
+		}
 		var open []Endpoint
 		for _, e := range eps {
 			if e.Policy.Auth == "" {
@@ -475,22 +480,26 @@ func TestNoWayAroundAPolicy(t *testing.T) {
 			worst[i].Public = o.Policy.Auth == ""
 		}
 		for range 60 {
-			path := ""
+			path, plain := "", true
 			for range 1 + r.Intn(3) {
 				s := words[r.Intn(len(words))]
 				switch r.Intn(7) {
 				case 0:
-					s = strings.ToUpper(s)
+					s, plain = strings.ToUpper(s), false
 				case 1:
-					s = fmt.Sprintf("%%%02x%s", s[0], s[1:])
+					s, plain = fmt.Sprintf("%%%02x%s", s[0], s[1:]), false
 				case 2:
-					s += ";x=1"
+					s, plain = s+";x=1", false
 				case 3:
-					s += ".json"
+					s, plain = s+".json", false
 				case 4:
 					s = fmt.Sprint(r.Intn(1000))
 				}
 				path += "/" + s
+			}
+			// And nothing is lost: some route takes what the service has.
+			if o := service(worst, "GET", path, false); plain && o != nil && !missing[o.Path] && !passes(eps, "GET", path) {
+				t.Fatalf("seed %d: nobody takes %s, of %s\nops: %v\nroutes: %v", seed, path, o.Path, paths, eps)
 			}
 			if !passes(open, "GET", path) {
 				continue

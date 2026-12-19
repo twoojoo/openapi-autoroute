@@ -6,7 +6,8 @@
 // With VERSION set it behaves like a real service instead: 404 for what is not
 // in its document, 403 for what is private there, and always its version in a
 // header, which tells its answers from those of the gateway. START delays the
-// start, BROKEN keeps it from getting ready.
+// start, BROKEN keeps it from getting ready. With IDP set it is the identity
+// provider instead.
 package main
 
 import (
@@ -63,6 +64,7 @@ func main() {
 		case version != "":
 			w.WriteHeader(answer(parsed, r))
 		default:
+			w.Header().Set("X-Seen-User", r.Header.Get("X-Autoroute-User")+r.Header.Get("X-Autoroute-Client")+r.Header.Get("X-Autoroute-Login")+r.Header.Get("X-User"))
 			n, _ := io.Copy(io.Discard, r.Body)
 			if d, err := time.ParseDuration(r.URL.Query().Get("sleep")); err == nil {
 				time.Sleep(d)
@@ -71,6 +73,9 @@ func main() {
 			fmt.Fprintf(w, "%s %s %d", r.Method, strings.ToLower(p), n)
 		}
 	})
+	if os.Getenv("IDP") != "" {
+		srv.Handler = idp()
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	done := make(chan struct{})

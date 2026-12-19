@@ -317,7 +317,7 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 		kept[route.Key(ep)] = true
 	}
 	at := map[string]map[string]bool{} // group -> endpoint -> taken in
-	shapes := map[string]map[string]bool{}
+	shapes, methods := map[string]map[string]bool{}, map[string]map[string]bool{}
 	about := map[string]route.Group{"": {}}
 	byName := map[string]gwv1.HTTPRoute{}
 	for _, l := range live {
@@ -329,7 +329,7 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 		g := group.Key()
 		about[g] = group
 		if at[g] == nil {
-			at[g], shapes[g] = map[string]bool{}, map[string]bool{}
+			at[g], shapes[g], methods[g] = map[string]bool{}, map[string]bool{}, map[string]bool{}
 		}
 		if len(route.Holds(l)) > 0 { // not emptied
 			for _, s := range route.Shapes(l) {
@@ -339,6 +339,8 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 		ok := route.Accepted(l)
 		for _, k := range route.Holds(l) {
 			at[g][k] = at[g][k] || ok
+			method, _, _ := strings.Cut(k, " ")
+			methods[g][method] = true
 		}
 	}
 	byID := map[string]PodVersion{}
@@ -407,6 +409,7 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 			}
 		}
 		waiting = true
+		somewhere := slices.ContainsFunc(old, func(h string) bool { _, there := at[h][k]; return there })
 		for _, h := range old {
 			if h == g {
 				continue
@@ -420,12 +423,14 @@ func (e *Engine) arrange(ctx context.Context, svc config.Service, placed []rollo
 				fits := p.Anywhere || len(about[h].Versions) > 0 && !slices.ContainsFunc(about[h].Versions, func(id string) bool {
 					return byID[id].Phase == rollout.Active && !slices.Contains(p.Versions, id)
 				})
-				// Under rules that ask less it would be open to more requests
-				// than before: better a short gap.
-				if about[h].Policy() != id && !policy.Tighter(about[h].Auth, p.Policy.Auth) {
+				// Never under rules that ask less, or count less, than its own:
+				// better a short gap. And only if it is nowhere else, or two
+				// routes would hand each other their endpoints for ever.
+				was := about[h]
+				if somewhere || was.LimitID != group.LimitID || was.Policy() != id && !policy.Tighter(was.Auth, p.Policy.Auth) {
 					continue
 				}
-				if !fits || !shapes[h][expose.Shape(p.Template)] {
+				if !fits || !methods[h][p.Method] || !shapes[h][expose.Shape(p.Template)] {
 					continue
 				}
 			}

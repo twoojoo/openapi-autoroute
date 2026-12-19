@@ -18,8 +18,14 @@ import (
 	"github.com/twoojoo/openapi-autoroute/internal/spec"
 )
 
-// UserHeader carries the caller to the rate limits, and to the service.
-const UserHeader = "X-Autoroute-User"
+// These carry the caller to the rate limits, and to the service. Each way to
+// authenticate has its own: Envoy clears the header of tokens on every
+// request, also when someone else has just written it.
+const (
+	UserHeader   = "X-Autoroute-User"   // from a token
+	ClientHeader = "X-Autoroute-Client" // from an API key
+	LoginHeader  = "X-Autoroute-Login"  // from a password
+)
 
 // Auth is what a caller needs: everything that is set. With several JWT, a
 // token for any of them will do.
@@ -76,12 +82,32 @@ func Hash(parts ...string) string {
 // User is the header that identifies the caller, empty when nothing does.
 func (a Auth) User() string {
 	switch {
-	case len(a.JWT) > 0, a.APIKey != nil, a.Basic != nil:
+	case len(a.JWT) > 0:
 		return UserHeader
+	case a.APIKey != nil:
+		return ClientHeader
+	case a.Basic != nil:
+		return LoginHeader
 	case a.External != nil:
 		return a.External.UserHeader
 	}
 	return ""
+}
+
+// Forged lists our headers that the gateway does not write for a: whatever
+// they say comes from the caller.
+func (a Auth) Forged() []string {
+	var out []string
+	if len(a.JWT) == 0 {
+		out = append(out, UserHeader)
+	}
+	if a.APIKey == nil {
+		out = append(out, ClientHeader)
+	}
+	if a.Basic == nil {
+		out = append(out, LoginHeader)
+	}
+	return out
 }
 
 // Names lists what is asked, for people.

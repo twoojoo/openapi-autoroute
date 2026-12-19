@@ -92,6 +92,10 @@ type OIDC struct {
 	ClientID     string    `yaml:"clientID"`
 	ClientSecret ObjectRef `yaml:"clientSecret"`
 	Scopes       []string  `yaml:"scopes" json:",omitempty"`
+	// AuthorizationEndpoint and TokenEndpoint are read from the issuer when
+	// left out.
+	AuthorizationEndpoint string `yaml:"authorizationEndpoint" json:",omitempty"`
+	TokenEndpoint         string `yaml:"tokenEndpoint" json:",omitempty"`
 	// CallbackPath and LogoutPath are answered by the gateway. {service} is
 	// replaced: two services of one host cannot share them.
 	CallbackPath string `yaml:"callbackPath"`
@@ -335,10 +339,19 @@ func (c *Config) validateProviders(bad report) {
 				if h != "" && !token.MatchString(h) {
 					bad("%s: %q is not a valid header", at, h)
 				}
+				if strings.HasPrefix(strings.ToLower(h), "x-autoroute-") {
+					bad("%s: %s is for the identity the gateway finds itself", at, h)
+				}
 			}
 		case p.OIDC != nil:
 			o := p.OIDC
 			address("issuer", o.Issuer)
+			if (o.AuthorizationEndpoint == "") != (o.TokenEndpoint == "") {
+				bad("%s: authorizationEndpoint and tokenEndpoint go together", at)
+			} else if o.TokenEndpoint != "" {
+				address("authorizationEndpoint", o.AuthorizationEndpoint)
+				address("tokenEndpoint", o.TokenEndpoint)
+			}
 			if o.ClientID == "" {
 				bad("%s: clientID is required", at)
 			}
