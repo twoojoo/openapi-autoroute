@@ -1,4 +1,5 @@
-# The configuration file, see the README. Required.
+# The configuration file. Required. All the fields are in
+# https://twoojoo.github.io/openapi-autoroute/reference/configuration
 config: {}
 #  defaults:
 #    parentRefs: [{name: public, namespace: gateways, sectionName: https}]
@@ -13,7 +14,8 @@ config: {}
 instance: ""
 
 # With 2 or more, one replica works and the others wait for its lease. Use 2
-# in production, and always with rollout.readinessGate: see docs/rollouts.md.
+# in production, and always with rollout.readinessGate: see
+# https://twoojoo.github.io/openapi-autoroute/operate/install
 replicas: 1
 
 # With 2 or more replicas: node maintenance stops one at a time.

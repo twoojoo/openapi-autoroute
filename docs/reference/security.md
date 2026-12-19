@@ -1,8 +1,11 @@
+---
+description: What openapi-autoroute protects from, what it cannot know, and what it needs from the gateway.
+---
 # Security model
 
 openapi-autoroute decides which paths of your services the gateway forwards. It reduces what is
-reachable. On Envoy Gateway it can also ask who is calling, with the [policies](policies.md) your
-documents and configuration describe.
+reachable. On Envoy Gateway it can also ask who is calling, with the
+[policies](../auth/index.md) your documents and configuration describe.
 
 ## Who can make something public
 
@@ -32,7 +35,7 @@ is **not published**, and the reason is logged.
 
 During a rollout the private paths of **every** running version are excluded, until its last pod is gone.
 A path that becomes private closes when the first pod that says so is ready. The controller normally
-reads the document before that, but only the [readiness gate](rollouts.md#the-readiness-gate)
+reads the document before that, but only the [readiness gate](../operate/rollouts.md#the-readiness-gate)
 guarantees it.
 
 When versions are not visible, a private operation that leaves the document keeps being excluded for
@@ -56,6 +59,16 @@ The same goes for endpoints with different authentication: an open `/orders/{id}
   to a frontend on `/`. `denyPrefixes` closes it with a 404. It compares the case exactly: `/API/x`
   is not under `/api`, and reaches the frontend, not your service.
 - **Other ways in**, such as a `LoadBalancer` service or another ingress.
+
+## Authentication and limits
+
+- **A policy deleted by hand opens its routes** until the controller writes it again: less than half a second in our tests, and
+  as long as the controller is stopped. Do not give people permission to delete them.
+- **Rate limits let requests through** when Redis does not answer, unless Envoy Gateway has
+  [`failClosed: true`](../limits/redis.md#when-redis-does-not-answer).
+- **An external authorization service must set its `userHeader`** on every 200, or the value sent by the caller gets through.
+- **A `SecurityPolicy` on the whole `Gateway`** does not apply to routes that have their own. The controller warns when it finds one.
+- **Inside the cluster** nothing is checked: pods can call your services directly.
 
 ## Expected from the gateway
 
@@ -86,4 +99,6 @@ The end-to-end test covers both on Envoy Gateway. Check them on any other gatewa
 - Documents are downloaded without credentials. If yours must not be public, serve it only inside
   the cluster: the document itself is not routed unless you expose it.
 
-To report a vulnerability see [SECURITY.md](../SECURITY.md).
+## Report a vulnerability
+
+See [SECURITY.md](https://github.com/twoojoo/openapi-autoroute/blob/main/SECURITY.md). Please do not open a public issue.

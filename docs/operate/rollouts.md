@@ -1,10 +1,17 @@
-# Rollouts
+---
+description: How endpoints follow old and new pods during a rolling update, a rollback or a failed release.
+---
+# Rolling updates
 
 During a rolling update old and new pods run side by side, with different documents. Behind one
 Service, a new endpoint may land on an old pod and an old endpoint on a new one: both answer 404.
 
 openapi-autoroute reads the document of **each version** and sends every endpoint only to pods that
 have it. Endpoints that do not change keep using your Service and all its pods.
+
+<RolloutDiagram />
+
+There is nothing to configure. It works like this for every Deployment whose document is read with `spec.path`.
 
 A version is the set of pods a Deployment creates from one template (`pod-template-hash`). It is
 *active* when at least one of its pods is ready. The *target* is the one with the highest revision,
@@ -39,7 +46,7 @@ pod. A revocation waits too, or a release that never starts would take down a wo
 
 `openapi-autoroute plan --live` shows the versions and which endpoints go to only some of them.
 
-## How
+## How it is done
 
 For an endpoint that not every version has, the controller creates a Service that selects one version
 only, waits until it has an address, adds a separate `HTTPRoute`, and removes the endpoint from its old
@@ -47,13 +54,21 @@ route once the gateway has accepted the new one. A route about to be deleted is 
 matches only `/.well-known/autoroute-retired`), because Envoy drops the backend before the route. Those Services go away a minute after the last route
 stops using them. Changes of pods and Services start a cycle at once, without waiting for `interval`.
 
-This needs Deployments, `spec.path`, network access from the controller to the **pods**, and the
-permissions the chart grants when `rollout.byVersion` is on. Otherwise (`spec.url`, StatefulSets, pods
-without the label, missing permissions) the controller says so and treats the service as a whole: every
-endpoint goes to all pods, `settle` and `removal.after` avoid flapping, and `drain` means `delayed`.
+## When versions are not visible
 
-With several Deployments behind one Service there is no target: every endpoint goes to the versions that
-have it, and a path private in one of them stays closed there.
+Routing by version needs Deployments, `spec.path`, network access from the controller to the **pods**, and the permissions the chart
+grants when `rollout.byVersion` is on.
+
+Otherwise (`spec.url`, StatefulSets, pods without the `pod-template-hash` label, missing permissions) the controller says so in the log
+and treats the service as a whole:
+
+- every endpoint goes to all pods;
+- a change that opens something waits for `settle` (5 minutes), and starts again if an old document shows up. Set it longer than your
+  slowest rollout;
+- `removal.policy: drain` works like `delayed`.
+
+With several Deployments behind one Service there is no target: every endpoint goes to the versions that have it, and a path private
+in one of them stays closed there.
 
 ## The readiness gate
 
@@ -67,7 +82,9 @@ closes the gap: a new pod gets no traffic until its routes are in place.
 1. In the configuration, for all services or one:
 
    ```yaml
-   rollout: {readinessGate: true}
+   # config.yaml
+   defaults:
+     rollout: {readinessGate: true}
    ```
 
 2. **Then**, in the Deployment of the service:
@@ -81,25 +98,16 @@ closes the gap: a new pod gets no traffic until its routes are in place.
    ```
 
 The price: **with the gate, no new pod becomes ready while the controller is down**. That stops
-releases, and also the replacement of pods after a node failure or a scale-up. Run two replicas of the
-controller (`replicas: 2` in the chart): one works, the other takes over in a few seconds when the first is
-stopped, and in about 20 when it dies without a word. To give it up, remove the gate from the Deployment first, then from the configuration.
+releases, and also the replacement of pods after a node failure or a scale-up. Run
+[two replicas](install.md#one-replica-or-two) of the controller.
+
+To give it up, remove the gate from the Deployment first, then from the configuration.
 
 If the document cannot be read or the gateway refuses a route, the pod keeps waiting and gets an event
 with the reason (`kubectl describe pod`); `autoroute_gated_pods` counts them.
 
 The controller opens the gate when the gateway has accepted the routes, plus two seconds for the proxies
 to receive them. Gateway API has no way to tell when they have.
-
-## One replica or two
-
-Traffic never goes through the controller, so a second replica only shortens the time without one. A crash or
-an upgrade takes seconds either way. When a node dies, Kubernetes waits about five minutes before it moves the
-pod; a second replica takes over in about 20 seconds.
-
-A release in those minutes, without the gate, reaches pods whose routes nobody updates: a path that became
-private **stays reachable**. With the gate, new pods do not start at all. So use two in production, and always
-with the gate. One is enough elsewhere.
 
 ## What you still need
 
@@ -113,10 +121,3 @@ with the gate. One is enough elsewhere.
 - Policies that attach to a Service by name (such as `BackendTLSPolicy`) or to a route by name do not cover the
   temporary ones. Attach them to the Gateway, or select routes by label.
 - A `NetworkPolicy` that lets the controller in must select the pods, as they are reached directly.
-
-## Similar projects
-
-- [openapi-route-definition-locator](https://github.com/jbretsch/openapi-route-definition-locator) builds
-  Spring Cloud Gateway routes from the documents of the services behind it.
-- [kuadrantctl](https://github.com/Kuadrant/kuadrantctl) generates an `HTTPRoute` from one document, as a
-  command.

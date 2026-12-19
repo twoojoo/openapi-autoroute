@@ -1,0 +1,10 @@
+config:
+  mode: observe
+  defaults:
+    parentRefs: [{name: public, namespace: gateways}]
+    hostnames: [api.example.com]
+  services:
+    - name: orders
+      namespace: shop
+      port: 80
+      spec: {path: /openapi.yaml}

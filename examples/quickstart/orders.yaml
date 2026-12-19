@@ -1,0 +1,50 @@
+# A stand-in for your service: it serves its document and answers everything.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: orders, namespace: shop}
+data:
+  openapi.yaml: |
+    openapi: 3.0.3
+    info: {title: Orders, version: 1.0.0}
+    paths:
+      /orders/{id}:
+        get:
+          x-autoroute-expose: true
+          security: [{partnerKey: []}]
+          parameters:
+            - {name: id, in: path, required: true, schema: {type: string}}
+      /orders/export:
+        get: {}
+      /status:
+        get:
+          x-autoroute-expose: true
+          security: []
+  default.conf: |
+    server {
+      listen 8080;
+      location = /openapi.yaml { root /etc/nginx/conf.d; }
+      location / { default_type text/plain; return 200 "orders answered $request_uri\n"; }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orders, namespace: shop}
+spec:
+  selector: {matchLabels: {app: orders}}
+  template:
+    metadata: {labels: {app: orders}}
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.29-alpine
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /openapi.yaml, port: 8080}}
+          volumeMounts: [{name: files, mountPath: /etc/nginx/conf.d}]
+      volumes: [{name: files, configMap: {name: orders}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: orders, namespace: shop}
+spec:
+  selector: {app: orders}
+  ports: [{port: 80, targetPort: 8080}]

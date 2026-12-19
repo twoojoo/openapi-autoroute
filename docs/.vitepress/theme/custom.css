@@ -1,0 +1,40 @@
+:root {
+  --vp-c-brand-1: #0f766e;
+  --vp-c-brand-2: #0d9488;
+  --vp-c-brand-3: #0f766e;
+  --vp-c-brand-soft: rgba(13, 148, 136, 0.14);
+}
+
+.dark {
+  --vp-c-brand-1: #5eead4;
+  --vp-c-brand-2: #2dd4bf;
+  --vp-c-brand-3: #0f766e;
+  --vp-c-brand-soft: rgba(45, 212, 191, 0.16);
+}
+
+/* Field names in reference tables stay on one line. */
+.vp-doc td:first-child code {
+  white-space: nowrap;
+}
+
+.diagram {
+  margin: 24px 0;
+  overflow-x: auto;
+}
+
+.diagram svg {
+  display: block;
+  width: 100%;
+  min-width: 600px;
+  height: auto;
+  font-family: var(--vp-font-family-base);
+}
+
+.diagram .box { fill: var(--vp-c-bg-soft); stroke: var(--vp-c-divider); }
+.diagram .main { fill: var(--vp-c-brand-soft); stroke: var(--vp-c-brand-2); }
+.diagram text { fill: var(--vp-c-text-1); font-size: 14px; }
+.diagram .small { fill: var(--vp-c-text-2); font-size: 12px; }
+.diagram .line { fill: none; stroke: var(--vp-c-text-3); stroke-width: 1.5; }
+.diagram .traffic { fill: none; stroke: var(--vp-c-brand-2); stroke-width: 2.5; }
+.diagram .tip { fill: var(--vp-c-text-3); }
+.diagram .traffic-tip { fill: var(--vp-c-brand-2); }

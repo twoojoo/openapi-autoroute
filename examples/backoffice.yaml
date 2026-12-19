@@ -1,0 +1,28 @@
+# Tools for employees: people log in with a browser, scripts use a password.
+# Everything in the documents is published, but nothing is open.
+auth:
+  login:
+    oidc:
+      issuer: https://sso.example.com
+      clientID: backoffice
+      clientSecret: {name: backoffice-oidc}
+      scopes: [openid, email]
+      forwardToken: true
+  scripts:
+    basic: {secret: {name: backoffice-scripts}}
+
+defaults:
+  parentRefs: [{name: internal, namespace: gateways}]
+  hostnames: [backoffice.example.com]
+  expose: all
+  auth: {enabled: true}
+
+services:
+  - name: reports
+    namespace: backoffice
+    port: 80
+    spec: {path: /openapi.json}
+    timeouts: {request: 300s}
+    extraPaths:
+      - {value: /ui, auth: login}
+    denyPrefixes: [/]

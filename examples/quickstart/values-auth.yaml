@@ -1,0 +1,15 @@
+config:
+  auth:
+    partnerKey:
+      apiKey:
+        secrets: [{name: partners}]
+        header: X-API-Key
+  defaults:
+    parentRefs: [{name: public, namespace: gateways}]
+    hostnames: [api.example.com]
+    auth: {enabled: true}
+  services:
+    - name: orders
+      namespace: shop
+      port: 80
+      spec: {path: /openapi.yaml}

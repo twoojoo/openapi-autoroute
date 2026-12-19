@@ -1,0 +1,53 @@
+# An API for customers with tokens and partners with keys. Every client has a
+# budget, and the admin paths are out of reach of application teams.
+auth:
+  customers:
+    jwt:
+      issuer: https://login.example.com
+      audiences: [api]
+      jwks: {uri: https://login.example.com/jwks, cache: 1h}
+  employees:
+    jwt:
+      issuer: https://sso.example.com
+      jwks: {uri: https://sso.example.com/jwks, cache: 1h}
+      claims: [{name: groups, values: [support, admins], array: true}]
+  partners:
+    apiKey: {secrets: [{name: partners}]}
+
+rateLimits:
+  standard: {requests: 100, per: minute, by: user}
+  bulk:                              # x-autoroute-rate-limit: bulk
+    scope: shared
+    limits:
+      - {requests: 5, per: second, by: user}
+      - {requests: 10000, per: day, by: user}
+  login: {requests: 5, per: minute, by: ip}
+
+defaults:
+  parentRefs: [{name: public, namespace: gateways, sectionName: https}]
+  hostnames: [api.example.com]
+  strict: true
+  auth: {enabled: true, schemes: {bearerAuth: customers, partnerKey: partners}}
+  rateLimit: standard
+  cors:
+    origins: [https://app.example.com]
+    headers: [Authorization, Content-Type]
+    credentials: true
+  rollout: {readinessGate: true}
+
+services:
+  - name: orders
+    namespace: shop
+    port: 80
+    spec: {path: /openapi.json}
+    rules:
+      - {path: /admin/**, auth: employees}
+      - {path: /orders/*, methods: [DELETE], auth: customers, scopes: [orders.delete]}
+
+  - name: accounts
+    namespace: identity
+    port: 80
+    spec: {path: /openapi.json}
+    exclude: [/internal/**]
+    rules:
+      - {path: /login, rateLimit: login}

@@ -1,0 +1,16 @@
+# A few services, routes only. Works with any Gateway API implementation that
+# supports regular expressions.
+defaults:
+  parentRefs: [{name: public, namespace: gateways, sectionName: https}]
+  hostnames: [api.example.com]
+  strict: true                       # every path parameter needs a format
+  paramPatterns: {"*Id": uuid, slug: any}
+services:
+  - {name: orders, namespace: shop, port: 80, spec: {path: /openapi.json}}
+  - {name: catalog, namespace: shop, port: 80, spec: {path: /openapi.json}}
+  - name: events
+    namespace: shop
+    port: 80
+    spec: {path: /openapi.json}
+    extraPaths:
+      - {value: /events/stream, timeouts: {request: 0s}}

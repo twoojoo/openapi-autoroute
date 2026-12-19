@@ -63,7 +63,7 @@ func New() *Server {
 	s.specTime = gauge("spec_last_success_timestamp_seconds", "When the document was last usable.")
 	s.rejected = gauge("rejected_routes", "Routes the gateway did not accept.")
 	s.policies = gauge("policies", "Policies of Envoy Gateway in use for the service.")
-	s.refused = gauge("rejected_policies", "Policies the gateway did not accept: their endpoints are closed.")
+	s.refused = gauge("rejected_policies", "Policies the gateway did not accept: new endpoints that need them stay closed.")
 	s.errors = counter("errors_total", "Cycles in which the cluster could not be updated.")
 	s.changes = counter("changes_total", "Cycles that changed at least one route.")
 	s.configOK = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "autoroute", Name: "config_up", Help: "0 when the configuration file is invalid and the previous one is in use."})

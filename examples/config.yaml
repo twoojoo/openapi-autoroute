@@ -1,7 +1,7 @@
 interval: 30s
 mode: enforce
 
-# Who may call, and how often: docs/policies.md. Envoy Gateway only.
+# Who may call, and how often. Envoy Gateway only.
 auth:
   oauth:
     jwt:
